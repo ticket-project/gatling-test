@@ -192,6 +192,18 @@ Gatling을 멈춘다(원격은 `pkill -f /tmp/capacity-<폴더>`). 증거 파일
 긴 실행을 위해 토큰 수명은 실행 길이 + 30분(최소 1시간), 원격 실행 제한은 실행 길이 + 15분이다. 결과 폴더 이름에 `-03-3`이 붙고,
 `steps.md`의 용도 칸에 시나리오가 들어간다. `summary.json`의 `client.rejections`·`minuteFailures`·`duplicateSales`에 판정에 쓴 값이 남는다.
 
+## 쓴 회차 다시 쓰기: `check-reuse.ps1`(운영)
+
+대형 회차(`920000001~`)를 다 쓰면 새로 넣는 대신 쓴 회차를 다시 쓴다(2026-11-13). 03-3은 결제하지 않아 실행 뒤 회차에 남는 것은
+취소·만료 주문 기록뿐이고, 새 주문을 막는 것은 같은 회원·회차의 PENDING 주문뿐이다. 마지막으로 쓴 지 10분이 지났고(Redis 선택 5분·선점 600초)
+아래가 `reusable`이면 그 회차를 `-PerformanceId`로 넘긴다. 아무것도 지우거나 바꾸지 않는다.
+
+```powershell
+.\scripts\capacity\check-reuse.ps1 -From 920000001 -To 920000040
+```
+
+-CheckOnly가 알려 주는 `large performances`는 남은 개수가 아니라 전체 개수다.
+
 ## 측정 규칙
 
 - 판정할 실행 전에 JVM을 데운다. `-Label warmup`을 새 회차로 돌리고, 출력의 `jvm: jit`(실행 중 JIT 컴파일 시간)이 3초 아래가 될 때까지 반복한다.
