@@ -27,7 +27,7 @@ ECS 전환과 측정 순서는 ticket 저장소 `docs/plans/scale-out-decisions.
 - 이 PC에 AWS CLI 2.36과 `session-manager-plugin`이 있다. psql은 없다.
 - ECS 서버 역할 `ticket-ecs-instance-role`에 `AmazonSSMManagedInstanceCore`가 붙어 있다.
 - Core 태스크 보안 그룹은 ECS 서버 보안 그룹의 8080을 받는다(Datadog 수집용). RDS 보안 그룹은 옛 Core 서버와 Core 태스크만 받는다.
-- JWT 비밀값은 SecureString `/ticket/prod/shared/JWT_SECRET`이다. DB 주소는 태스크 정의 일반 환경 변수 `SPRING_DATASOURCE_URL`에 있다.
+- JWT 비밀값은 SecureString `/ticket/prod/shared/JWT_SECRET`이다. DB 주소는 태스크 정의 1번에서는 일반 환경 변수 `SPRING_DATASOURCE_URL`이었고, 2번부터는 공개 저장소에 남지 않게 SecureString `/ticket/prod/core/SPRING_DATASOURCE_URL`이다(2026-11-17 같은 날 바뀜).
 - Core 태스크 정의(`ticket-be`)는 CPU 1792, 메모리 2560이고 이미지 태그가 commit이다.
 - 운영 DB에는 `datadog` 계정(`pg_monitor`)이 있다. Datadog 수집용이다.
 
@@ -52,7 +52,7 @@ AWS 권장 방식을 익히는 쪽을 골랐다.
   올라간 서버.
 - 중계 서버: Auto Scaling 그룹 `ticket-misc-asg`의 InService 인스턴스. measure 서버로 중계하면 SSM 에이전트가 Core와 CPU를
   나눠 써 측정이 흔들린다.
-- DB 주소·이름: 태스크 정의의 `SPRING_DATASOURCE_URL`을 지금 bash와 같은 방식으로 나눈다.
+- DB 주소·이름: 태스크 정의의 `SPRING_DATASOURCE_URL`(일반 환경 변수, 없으면 `secrets`가 가리키는 SSM 값)을 지금 bash와 같은 방식으로 나눈다.
 
 ### 통로 (SSM 포트 포워딩)
 

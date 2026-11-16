@@ -216,7 +216,15 @@ function Find-EcsTarget {
     $container = @($definition.containerDefinitions | Where-Object { $_.name -eq $EcsCoreService })[0]
     $environment = @{}
     foreach ($e in $container.environment) { $environment[$e.name] = $e.value }
-    $db = Split-JdbcUrl $environment["SPRING_DATASOURCE_URL"]
+    # 태스크 정의 2번부터 RDS 주소는 공개 저장소에 남지 않게 SSM 비밀값이다(ticket ops/ecs/ticket-be.json, 2026-11-17).
+    # 1번처럼 환경 변수에 있으면 그 값을 쓴다.
+    $jdbcUrl = $environment["SPRING_DATASOURCE_URL"]
+    if (-not $jdbcUrl) {
+        $secret = @($container.secrets | Where-Object { $_.name -eq "SPRING_DATASOURCE_URL" })[0]
+        if (-not $secret) { Fail "SPRING_DATASOURCE_URL is neither an environment variable nor a secret of the Core task definition" }
+        $jdbcUrl = Get-EcsParameter $secret.valueFrom
+    }
+    $db = Split-JdbcUrl $jdbcUrl
     $containerInstances = @((Invoke-Aws (@("ecs", "describe-container-instances", "--cluster", $EcsCluster, "--container-instances") + @($tasks | ForEach-Object { $_.containerInstanceArn } | Sort-Object -Unique))).containerInstances)
     $instanceTypes = @{}
     foreach ($r in (Invoke-Aws (@("ec2", "describe-instances", "--instance-ids") + @($containerInstances | ForEach-Object { $_.ec2InstanceId }))).Reservations) {
