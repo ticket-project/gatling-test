@@ -60,6 +60,9 @@ Gatling이 잰 응답 시간만으로는 Core의 한계인지 부하 발생기�
 # 운영: 준비는 스크립트가 하고, 사람이 줄 것은 부하 발생기 IP뿐이다
 .\scripts\capacity\run-step.ps1 -Prod -CheckOnly                                   # 부하 없이 준비·점검만
 .\scripts\capacity\run-step.ps1 -Prod -LoadHost ubuntu@<EC2 IP> -UsersPerSecond 20 -Label warmup
+# ECS 운영: 운영 쪽 SSH 대신 AWS API와 SSM 포트 포워딩. -CheckOnly는 부하 발생기 없이 된다
+.\scripts\capacity\run-step.ps1 -Prod -Ecs -CheckOnly
+.\scripts\capacity\run-step.ps1 -Prod -Ecs -LoadHost ubuntu@<EC2 IP> -Scenario 03-3 -UsersPerSecond 5 -Label warmup
 ```
 
 `-Prod`는 운영 호스트(`-ProdHost`, 기본 `ubuntu@oneticket.site`)에 SSH로 들어가 아래를 스스로 한다(`prod-target.ps1`).
@@ -78,6 +81,21 @@ Gatling이 잰 응답 시간만으로는 Core의 한계인지 부하 발생기�
 6. 앞 실행의 부하가 빠질 때까지(health UP, Hikari pending 0, 바쁜 요청 스레드 5 이하) 5초 간격으로 최대 3분 기다린다.
 7. 조건(commit, Core 기동 시간, DB 규모, 회차)을 `prod-conditions.json`에 남긴다.
 
+`-Ecs`(`-Prod`를 켠다)는 ECS로 켠 운영 환경용이다. 운영 쪽에 SSH를 쓰지 않고 이 PC가 다음을 한다(`prod-target.ps1`의 ECS 절,
+설계는 [ECS 측정 준비 설계](../../docs/superpowers/specs/2026-11-17-ecs-capacity-target-design.md)).
+
+1. AWS API로 클러스터 `ticket`·서비스 `ticket-be`의 RUNNING 태스크(IP, 태스크 정의, 올라간 서버)와 중계용 misc 서버, DB 주소를 찾는다.
+   태스크 수·IP·서버 유형, 태스크 정의, CPU·메모리, `JAVA_TOOL_OPTIONS`·`HIKARI`·`TOMCAT` 환경 변수를 `server-conditions.txt`에 남긴다.
+2. Core 태스크마다 misc 서버를 거치는 SSM 포트 포워딩(`AWS-StartPortForwardingSessionToRemoteHost`)을 열어 `-MetricsUrl`로 쓴다.
+3. JWT secret은 Parameter Store `/ticket/prod/shared/JWT_SECRET`에서 메모리로만 받는다.
+4. DB는 조회할 때마다 SSM 포트 포워딩을 열고 이 PC의 psql로 읽기 전용 측정 계정 `loadtest_ro`(비밀번호 `/ticket/prod/loadtest/DB_PASSWORD`)로 묻는다.
+   세션은 기본 20분 동안 조용하면 닫혀서 실행 내내 열어 두지 않는다. 비밀번호는 psql 프로세스의 `PGPASSWORD`로만 넘긴다.
+
+`-CheckOnly`는 부하 발생기 없이 된다. 이 PC에 AWS CLI와 psql이 필요하다. 준비 절차는 ticket `.agents/skills/core-capacity/production.md`의 "ECS 운영".
+
+지표 통로(SSH 터널, SSM 포트 포워딩) 프로세스가 죽어 지표를 못 읽으면 Core가 무너진 것과 구분해 INVALID(`tunnel closed`, 종료 코드 3)로 끝낸다.
+긴 실행은 자동 중단 시점에, 30초 실행은 실행 뒤 지표를 읽을 때 드러난다. 프로세스가 살아 있는데 통로만 막힌 경우는 가리지 못해 예전처럼 FAIL(aborted)이다.
+
 `-Prod` 없이 각 값을 직접 줄 수도 있다. 이때 JWT secret은 `-JwtSecret`이나 환경 변수 `LOADTEST_JWT_SECRET`으로 준다.
 
 - `-MetricsUrl`: health와 `/actuator/prometheus`를 읽을 주소다. 비우면 `-CoreUrl`이다. 운영 Core는 actuator를 밖에 열지 않는다.
@@ -85,8 +103,7 @@ Gatling이 잰 응답 시간만으로는 Core의 한계인지 부하 발생기�
   하나로 읽으면 요청마다 다른 인스턴스가 답해 숫자가 섞인다. 요청 분포는 모든 인스턴스를 더하고, 연결·스레드·CPU 최대는
   가장 바쁜 인스턴스 값으로 판정하며, 인스턴스별 값은 `summary.json`의 `server.instances`에 남는다. 사용자당 Core CPU는
   모든 인스턴스 CPU의 합이고 JIT은 가장 덜 데워진 인스턴스 값이다. 이 PC가 각 Core의 8080에 닿아야 한다(보안 그룹 또는 터널).
-  `-Prod`와 함께 주면 운영 호스트 터널 대신 이 주소들을 쓴다. 운영 준비(commit·이미지 확인 등)는 아직 Core가 운영 호스트
-  한 대에 있다고 본다. Core 전용 호스트로 옮기면 `prod-target.ps1`을 함께 고친다.
+  `-Prod`와 함께 주면 운영 호스트 터널 대신 이 주소들을 쓴다. ECS는 `-Ecs`가 태스크마다 주소를 연다.
 - `-LoadHost`: Gatling만 그 EC2에서 SSH로 돌린다. 토큰·피더 생성, 회차 검사, 1초 지표 수집, 판정은 이 PC에서 한다.
   실행마다 이 작업 트리를 EC2의 `-RemoteProjectDir`(기본 `~/gatling-test`)에 풀고, 토큰·피더를 `/tmp/capacity-<결과 폴더 이름>`에 올린다.
   끝나면 결과를 받아 오고 EC2의 그 폴더(토큰 포함)를 지운다. EC2에는 JWT secret이 가지 않는다. `-KeyPath`를 비우면 `ticket-test-key-01.pem`을 찾는다.

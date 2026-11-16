@@ -34,6 +34,9 @@ param(
     # 키는 -KeyPath, 비우면 ~/.ssh/ticket-test-key-01.pem부터 찾는다(운영 호스트와 부하 발생기가 같은 키).
     [switch]$Prod,
     [string]$ProdHost = "ubuntu@oneticket.site",
+    # ECS 운영(-Prod를 켠다). SSH 대신 이 PC가 AWS API로 Core 태스크·비밀값을 읽고, Core 지표와 DB는 misc 서버를 거치는
+    # SSM 포트 포워딩으로 읽는다(prod-target.ps1 ECS 절). -CheckOnly는 부하 발생기 없이 된다. 이 PC에 AWS CLI·psql이 필요하다.
+    [switch]$Ecs,
     # -Prod 준비와 점검만 하고 부하는 보내지 않는다. Core EC2를 켠 뒤나 다른 PC에서 준비가 됐는지 볼 때 쓴다.
     [switch]$CheckOnly
 )
@@ -86,6 +89,7 @@ $AbortAfterSeconds = if ($DurationSeconds -gt 120) { 30 } else { 0 }
 
 # -Prod면 prod-target.ps1이 진짜 Stop-ProdTunnel로 덮어쓴다.
 function Stop-ProdTunnel {}
+function Test-TunnelLost { $false }
 function Fail([string]$message) { Stop-ProdTunnel; Write-Host "ABORT: $message" -ForegroundColor Red; exit 2 }
 # 예상하지 못한 예외도 중단(2)으로 끝낸다. 그대로 두면 종료 코드 1(FAIL과 같은 값)이 되어 판정과 섞인다.
 trap { Fail "unexpected error: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))" }
@@ -129,6 +133,7 @@ function Get-SampleUrl([string]$base) {
 }
 
 # --- 대상과 입력 확인 ----------------------------------------------------------------------------
+if ($Ecs) { $Prod = [switch]::Present }
 if ($Prod) {
     # 운영 묶음의 기본값. 터널·secret·회차는 결과 폴더를 만든 뒤 "운영 준비"에서 채운다.
     if (-not $PSBoundParameters.ContainsKey('CoreUrl')) { $CoreUrl = "https://oneticket.site" }
@@ -172,12 +177,17 @@ if ($Prod) {
     . (Join-Path $repo "scripts\distributed-common.ps1")
     . (Join-Path $PSScriptRoot "prod-target.ps1")
     $LocalProjectDir = $repo
-    try { Initialize-SshSession -RunDir $runDir } catch { Fail "SSH setup failed: $($_.Exception.Message)" }
-    $prodInfo = Get-ProdPreflight -Full:$CheckOnly -FindPerformance:($PerformanceId -le 0)
+    # ECS는 운영 쪽에 SSH를 쓰지 않는다. SSH는 부하 발생기를 줄 때만 준비한다.
+    if (-not $Ecs -or $LoadHost) {
+        try { Initialize-SshSession -RunDir $runDir } catch { Fail "SSH setup failed: $($_.Exception.Message)" }
+    }
+    $prodInfo = if ($Ecs) { Get-EcsPreflight -Full:$CheckOnly -FindPerformance:($PerformanceId -le 0) } else { Get-ProdPreflight -Full:$CheckOnly -FindPerformance:($PerformanceId -le 0) }
     Write-Utf8 (Join-Path $runDir "server-conditions.txt") $prodInfo.Conditions
-    if (-not $metricsGiven) { $MetricsUrls = @(Start-ProdTunnel $prodInfo.CoreIp) }
+    if (-not $metricsGiven) {
+        $MetricsUrls = if ($Ecs) { @($prodInfo.CoreIps | ForEach-Object { Start-EcsMetricsForward $_ }) } else { @(Start-ProdTunnel $prodInfo.CoreIp) }
+    }
     $sampleUrls = @($MetricsUrls | ForEach-Object { Get-SampleUrl $_ })
-    if (-not $PSBoundParameters.ContainsKey('JwtSecret')) { $JwtSecret = Get-ProdJwtSecret }
+    if (-not $PSBoundParameters.ContainsKey('JwtSecret')) { $JwtSecret = if ($Ecs) { Get-EcsJwtSecret } else { Get-ProdJwtSecret } }
     if (-not $CoreCommit) { $CoreCommit = $prodInfo.Commit.Substring(0, [Math]::Min(8, $prodInfo.Commit.Length)) }
     if ($PerformanceId -le 0) {
         if ($prodInfo.NextPerformance -le 0) { Fail "no large performance is left after the last load-test order; seed more large performances" }
@@ -190,7 +200,7 @@ if ($Prod) {
     for ($i = 0; $i -lt $MetricsUrls.Count; $i++) { Wait-CoreRecovered $MetricsUrls[$i] $sampleUrls[$i] }
     # 여러 대면 가장 늦게 뜬 인스턴스 기준이다(첫 실행을 예열로 쓸지 정하는 값).
     $uptime = ($sampleUrls | ForEach-Object { [double][regex]::Match((Get-Text $_), '(?m)^process_uptime_seconds\{[^}]*\} ([0-9.eE+-]+)').Groups[1].Value } | Measure-Object -Minimum).Minimum
-    $prodConditions = [ordered]@{ prodHost = $ProdHost; image = $prodInfo.Image; coreCommit = $CoreCommit
+    $prodConditions = [ordered]@{ prodHost = $(if ($Ecs) { "ecs:ticket/ticket-be" } else { $ProdHost }); image = $prodInfo.Image; coreCommit = $CoreCommit
         coreUptimeSeconds = [Math]::Round([double]$uptime); membersEstimate = $prodInfo.MembersEstimate; ordersEstimate = $prodInfo.OrdersEstimate
         maxConnections = $prodInfo.MaxConnections; largePerformances = $prodInfo.LargePerformances; performanceId = $PerformanceId
         loadHost = $LoadHost; memberIdsFile = $MemberIdsFile; sampleUrlFiltered = @($sampleUrls | Where-Object { $_ -notmatch 'includedNames' }).Count -eq 0; metricsUrls = $MetricsUrls }
@@ -348,7 +358,7 @@ $walBefore = Get-Wal
 # 주문 테이블에는 회차 인덱스가 없어 회차로 거르면 운영 주문 500만 건을 다 읽는다(운영 점검 최소, P-020).
 # 실행 직전 주문·주문좌석 ID 최댓값(PK라 바로 읽힌다)을 기억해 두고, 실행 뒤에는 그보다 큰 ID(이번 실행이 만든 행)만 읽는다.
 function Invoke-BookingSql([string]$sql) {
-    if ($Prod) { return ((Invoke-ProdBash ($prodPsqlPrelude + "`npsqlq ""$sql""")) -join "").Trim() }
+    if ($Prod) { return ((Invoke-ProdSql $sql) -join "").Trim() }
     if ($pgContainer) { return "$(& docker exec $pgContainer psql -U ticket -d ticket -At -F ',' -c $sql)".Trim() }
     $null
 }
@@ -379,8 +389,11 @@ if ($ThreadDumps -gt 0) {
 }
 if (-not $sampleUrls) { $sampleUrls = @($MetricsUrls | ForEach-Object { Get-SampleUrl $_ }) }
 $abortFile = Join-Path $runDir ".abort"
-$sampler = Start-Job -ArgumentList $sampleUrls, $metricsFile, $stopFile, $ThreadDumps, $jcmd, $corePid, $runDir, $container, $abortFile, $tomcatMax, $AbortAfterSeconds -ScriptBlock {
-    param($urls, $file, $stop, $dumps, $jcmd, $corePid, $dir, $container, $abortFile, $busyLimit, $abortAfter)
+# 지표 통로(SSH 터널, SSM 포트 포워딩) 프로세스. 지표를 못 읽는 동안 이 중 하나가 죽어 있으면 Core가 아니라 통로가 끊긴 것이다.
+$tunnelPids = @(if ($Prod) { $script:prodTunnels | ForEach-Object { $_.Id } })
+$sampler = Start-Job -ArgumentList $sampleUrls, $metricsFile, $stopFile, $ThreadDumps, $jcmd, $corePid, $runDir, $container, $abortFile, $tomcatMax, $AbortAfterSeconds, $tunnelPids -ScriptBlock {
+    param($urls, $file, $stop, $dumps, $jcmd, $corePid, $dir, $container, $abortFile, $busyLimit, $abortAfter, $tunnelPids)
+    $tunnelLost = $false
     # instance는 -MetricsUrl 순서(1부터)다. 한 줄이 한 인스턴스의 한 초다.
     Set-Content $file "time`tinstance`thikari_active`thikari_pending`ttomcat_busy`tprocess_cpu`tsystem_cpu"
     $names = "hikaricp_connections_active", "hikaricp_connections_pending", "tomcat_threads_busy_threads", "process_cpu_usage", "system_cpu_usage"
@@ -413,12 +426,17 @@ $sampler = Start-Job -ArgumentList $sampleUrls, $metricsFile, $stopFile, $Thread
                     }
                     [IO.File]::WriteAllText((Join-Path $dir "thread-dump-$taken.txt"), $dump, [Text.UTF8Encoding]::new($false))
                 }
-            } catch { Add-Content $file "$t`t$index`tTIMEOUT" }
+            } catch {
+                Add-Content $file "$t`t$index`tTIMEOUT"
+                if (@($tunnelPids | Where-Object { -not (Get-Process -Id $_ -ErrorAction SilentlyContinue) }).Count -gt 0) { $tunnelLost = $true }
+            }
             if ($stuck) { $anyStuck = $true }
         }
         if (-not $anyStuck) { $stuckSince = $null } elseif (-not $stuckSince) { $stuckSince = Get-Date }
         if ($abortAfter -gt 0 -and $stuckSince -and ((Get-Date) - $stuckSince).TotalSeconds -ge $abortAfter -and -not (Test-Path $abortFile)) {
-            Set-Content $abortFile "request threads all busy ($busyLimit) or metrics timing out for ${abortAfter}s since $($stuckSince.ToString('HH:mm:ss'))"
+            # "metrics tunnel closed"로 시작하면 판정이 FAIL이 아니라 INVALID다(아래 자동 중단 처리).
+            $message = if ($tunnelLost) { "metrics tunnel closed: a tunnel process exited and metrics timed out for ${abortAfter}s" } else { "request threads all busy ($busyLimit) or metrics timing out for ${abortAfter}s" }
+            Set-Content $abortFile "$message since $($stuckSince.ToString('HH:mm:ss'))"
         }
         Start-Sleep -Milliseconds 1000
     }
@@ -459,8 +477,14 @@ if ($LoadHost) {
 New-Item -ItemType File $stopFile | Out-Null
 Wait-Job $sampler -Timeout 10 | Out-Null; Remove-Job $sampler -Force
 Remove-Item $stopFile -ErrorAction SilentlyContinue
-$after = @(Get-Metrics)
-Save-Metrics $after "prometheus-after"
+# 통로가 끊겨 실행 뒤 지표를 못 읽으면 중단(2)이 아니라 INVALID로 남긴다. 30초 실행은 자동 중단이 없어 여기서 처음 드러난다.
+try {
+    $after = @(Get-Metrics)
+    Save-Metrics $after "prometheus-after"
+} catch {
+    if (-not (Test-TunnelLost)) { throw }
+    if (-not (Test-Path $abortFile)) { Set-Content $abortFile "metrics tunnel closed: a tunnel process exited before the after-run metrics" }
+}
 # 운영 지표는 여기까지 읽는다. 이후는 결과 받아 오기와 이 PC의 분석뿐이다.
 Stop-ProdTunnel
 $walAfter = Get-Wal
@@ -486,19 +510,24 @@ if ($LoadHost) {
 # 자동 중단한 실행은 Gatling이 증거 파일을 쓰기 전에 끝났다. 중단(2)이 아니라 FAIL(1)로 남긴다.
 $commitLabel = if ($coreInfo) { "@$($coreInfo.commit)" } elseif ($CoreCommit) { "@$CoreCommit" } else { "@unknown" }
 $stepLabel = if ($isRealistic) { "$Label $Scenario $commitLabel" } else { "$Label $commitLabel" }
+# 통로가 끊겨 멈춘 실행은 Core를 판정할 수 없으므로 INVALID(3)다. 새 회차로 다시 잰다.
 if (Test-Path $abortFile) {
     $reason = "aborted: " + (Get-Content $abortFile -Raw).Trim()
+    $tunnelClosed = $reason -like "aborted: metrics tunnel closed*"
+    $verdict = if ($tunnelClosed) { "INVALID" } else { "FAIL" }
     $summary = [ordered]@{ runId = $runId; label = $Label; scenario = $Scenario; startedAt = $startedAt.ToString("s"); coreUrl = $CoreUrl
         performanceId = $PerformanceId; usersPerSecond = $UsersPerSecond; durationSeconds = $DurationSeconds; users = $users
-        verdict = "FAIL"; invalidReasons = @(); failReasons = @($reason) }
+        verdict = $verdict; invalidReasons = @(if ($tunnelClosed) { $reason }); failReasons = @(if (-not $tunnelClosed) { $reason }) }
     Write-Utf8 (Join-Path $runDir "summary.json") ($summary | ConvertTo-Json -Depth 4)
-    $row = "| {0} | {1} | {2} x {3}s | {4} | - | - | - | - | valid | FAIL (aborted) |" -f $startedAt.ToString("MM-dd HH:mm"), $stepLabel, $UsersPerSecond, $DurationSeconds, $PerformanceId
+    $validity = if ($tunnelClosed) { "invalid" } else { "valid" }
+    $outcome = if ($tunnelClosed) { "INVALID (tunnel closed)" } else { "FAIL (aborted)" }
+    $row = "| {0} | {1} | {2} x {3}s | {4} | - | - | - | - | {5} | {6} |" -f $startedAt.ToString("MM-dd HH:mm"), $stepLabel, $UsersPerSecond, $DurationSeconds, $PerformanceId, $validity, $outcome
     Write-Utf8 (Join-Path $runDir "summary.md") $row
     [IO.File]::AppendAllText((Join-Path $repo "distributed-results-join\capacity\steps.md"), $row + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
     Write-Host ""
-    Write-Host "verdict: FAIL"
-    Write-Host "  fail: $reason" -ForegroundColor Red
-    exit 1
+    Write-Host "verdict: $verdict"
+    Write-Host "  $($verdict.ToLower()): $reason" -ForegroundColor Red
+    exit $(if ($tunnelClosed) { 3 } else { 1 })
 }
 
 # --- 분석 ------------------------------------------------------------------------------------

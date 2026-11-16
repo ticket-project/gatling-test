@@ -6,7 +6,8 @@
 # 호출하는 쪽 변수를 읽는다: $SshCommand, $SshOptions(Initialize-SshSession), $ProdHost, $runDir.
 # 메시지는 영어로 쓴다(Windows PowerShell 5.1은 BOM 없는 UTF-8 스크립트의 한글 문자열을 깨뜨린다).
 
-$script:prodTunnel = $null
+# 지표 통로 프로세스(옛 EC2 SSH 터널, ECS SSM 포트 포워딩). 1초 수집은 이 프로세스가 죽었는지로 통로 끊김을 가린다.
+$script:prodTunnels = @()
 
 # 원격 bash 스크립트를 base64로 보내 실행한다. 따옴표·CRLF가 Windows 명령행을 거치며 깨지지 않게 한다.
 # 스크립트 본문에는 비밀값이 없다. 비밀값은 원격에서 읽어 원격에서만 쓴다.
@@ -94,9 +95,15 @@ echo '# docker stats'; sudo docker stats --no-stream --format 'table {{.Name}}\t
     [pscustomobject]$info
 }
 
+# 운영 DB에 SQL 하나를 묻고 결과 줄을 돌려준다. ECS는 SSM 포트 포워딩과 이 PC의 psql, 옛 EC2는 운영 호스트의 psql 컨테이너.
+function Invoke-ProdSql([string]$sql) {
+    if ($Ecs) { return Invoke-EcsSql @($sql) }
+    Invoke-ProdBash ($prodPsqlPrelude + "`npsqlq ""$sql""")
+}
+
 # 부하 회원 ID를 실제 DB 순서대로 받는다. 파일이 없을 때만 부른다.
 function Save-ProdMemberIds([string]$path, [int]$count) {
-    $ids = Invoke-ProdBash ($prodPsqlPrelude + "`npsqlq ""select id from members where deleted_at is null and email like 'loadtest%@test.com' and role = 'MEMBER' order by id limit $count""")
+    $ids = Invoke-ProdSql "select id from members where deleted_at is null and email like 'loadtest%@test.com' and role = 'MEMBER' order by id limit $count"
     $ids = @($ids | Where-Object { $_ -match '^\d+$' })
     if ($ids.Count -lt $count) { Fail "production has only $($ids.Count) load-test members, need $count" }
     New-Item -ItemType Directory -Force (Split-Path $path) | Out-Null
@@ -117,19 +124,29 @@ function Start-ProdTunnel([string]$coreIp) {
     # Start-Process는 인수를 따옴표 없이 공백으로 잇는다. 공백이 든 인수(경로)만 따옴표로 감싼다.
     $arguments = @($SshOptions + @("-o", "ExitOnForwardFailure=yes", "-N", "-L", "127.0.0.1:${port}:${coreIp}:8080", $ProdHost) |
         ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } })
-    $script:prodTunnel = Start-Process -FilePath $SshCommand -ArgumentList $arguments -NoNewWindow -PassThru `
+    $tunnel = Start-Process -FilePath $SshCommand -ArgumentList $arguments -NoNewWindow -PassThru `
         -RedirectStandardOutput (Join-Path $runDir "tunnel.log") -RedirectStandardError (Join-Path $runDir "tunnel.err")
+    $script:prodTunnels += $tunnel
     $url = "http://127.0.0.1:$port"
     for ($i = 0; $i -lt 30; $i++) {
-        if ($script:prodTunnel.HasExited) { Fail "SSH tunnel to ${coreIp}:8080 exited (see tunnel.err)" }
+        if ($tunnel.HasExited) { Fail "SSH tunnel to ${coreIp}:8080 exited (see tunnel.err)" }
         try { Get-Text "$url/actuator/health" | Out-Null; return $url } catch { Start-Sleep -Milliseconds 500 }
     }
     Fail "SSH tunnel to ${coreIp}:8080 did not answer within 15s"
 }
 
-function Stop-ProdTunnel {
-    if ($script:prodTunnel -and -not $script:prodTunnel.HasExited) { Stop-Process -Id $script:prodTunnel.Id -Force -ErrorAction SilentlyContinue }
+# 프로세스 트리째 끈다. aws.exe는 session-manager-plugin을 자식으로 띄워 aws.exe만 끄면 플러그인이 포트를 쥔 채 남는다.
+function Stop-TunnelProcess($process) {
+    if ($process -and -not $process.HasExited) { & cmd /c "taskkill /T /F /PID $($process.Id) >nul 2>&1" }
 }
+
+function Stop-ProdTunnel {
+    foreach ($tunnel in $script:prodTunnels) { Stop-TunnelProcess $tunnel }
+    $script:prodTunnels = @()
+}
+
+# 지표 통로 중 하나라도 죽었으면 참이다. 지표를 못 읽을 때 Core가 무너진 것인지 통로가 끊긴 것인지 가른다.
+function Test-TunnelLost { @($script:prodTunnels | Where-Object { $_.HasExited }).Count -gt 0 }
 
 # 앞 실행의 부하가 빠질 때까지 기다린다. health UP, 연결 대기 0, 바쁜 요청 스레드 5개 이하를 5초 간격으로 최대 3분 본다.
 # (2026-10-17 운영 사다리에서 쓴 회복 확인과 같다.) 지표는 run-step의 Get-SampleUrl이 거른 주소로 읽는다.
@@ -146,4 +163,170 @@ function Wait-CoreRecovered([string]$url, [string]$sampleUrl) {
         Start-Sleep -Seconds 5
     }
     Fail "Core did not recover within 3 minutes (health UP, hikari pending 0, tomcat busy <= 5)"
+}
+
+# --- ECS(-Ecs) -------------------------------------------------------------------------------------
+# ECS의 Core는 비공개 서브넷의 태스크라 SSH로 들어갈 서버가 없다. 이 PC가 AWS API로 태스크·비밀값을 읽고, Core 지표와 DB는
+# misc 서버를 중계로 하는 SSM 포트 포워딩으로 이 PC 포트에 끌어온다(설계: docs/superpowers/specs/2026-11-17-ecs-capacity-target-design.md).
+# misc 서버(FE·scheduler)로 중계한다. measure 서버로 중계하면 SSM 에이전트가 Core와 CPU를 나눠 써 측정이 흔들린다.
+# 이름은 ticket ops/terraform과 같다. SSM 에이전트는 NAT로 나가므로 terraform apply -var on=true일 때만 된다.
+$EcsRegion = "ap-northeast-2"
+$EcsCluster = "ticket"
+$EcsCoreService = "ticket-be"
+$EcsRelayAsg = "ticket-misc-asg"
+$EcsJwtParameter = "/ticket/prod/shared/JWT_SECRET"
+# 측정 도구의 DB 조회는 모두 읽기라 앱 계정 대신 읽기 전용 측정 계정을 쓴다(SELECT: members, orders, order_seats, performances).
+$EcsDbUser = "loadtest_ro"
+$EcsDbPasswordParameter = "/ticket/prod/loadtest/DB_PASSWORD"
+$script:ecsTarget = $null
+
+function Invoke-Aws([string[]]$arguments) {
+    $out = & aws @arguments --region $EcsRegion --output json
+    if ($LASTEXITCODE -ne 0) { Fail "aws $($arguments[0]) $($arguments[1]) failed (exit $LASTEXITCODE)" }
+    ($out -join "`n") | ConvertFrom-Json
+}
+
+# SecureString 값을 메모리로만 돌려준다. 화면·파일·명령행에 남기지 않는다.
+function Get-EcsParameter([string]$name) {
+    $value = & aws ssm get-parameter --name $name --with-decryption --query Parameter.Value --output text --region $EcsRegion
+    if ($LASTEXITCODE -ne 0 -or -not $value) { Fail "could not read SSM parameter $name" }
+    "$value".Trim()
+}
+
+# jdbc:postgresql://host[:port]/db[?options]
+function Split-JdbcUrl([string]$url) {
+    if ($url -notmatch '^jdbc:postgresql://([^/:?]+)(?::(\d+))?/([^?]+)') { Fail "SPRING_DATASOURCE_URL of the Core task definition is not a PostgreSQL JDBC URL" }
+    $port = if ($Matches[2]) { [int]$Matches[2] } else { 5432 }
+    [pscustomobject]@{ Host = $Matches[1]; Port = $port; Database = $Matches[3] }
+}
+
+# 지금 도는 Core 태스크(IP, 태스크 정의, 올라간 서버)와 중계 서버, DB 주소를 찾는다. 한 실행에 한 번만 묻는다.
+function Find-EcsTarget {
+    if ($script:ecsTarget) { return $script:ecsTarget }
+    $arns = @((Invoke-Aws @("ecs", "list-tasks", "--cluster", $EcsCluster, "--service-name", $EcsCoreService, "--desired-status", "RUNNING")).taskArns)
+    if ($arns.Count -eq 0) { Fail "no running $EcsCoreService task in cluster $EcsCluster (terraform apply -var on=true?)" }
+    $tasks = @((Invoke-Aws (@("ecs", "describe-tasks", "--cluster", $EcsCluster, "--tasks") + $arns)).tasks | Sort-Object taskArn)
+    $ips = @(foreach ($t in $tasks) {
+        (@($t.attachments | Where-Object { $_.type -eq "ElasticNetworkInterface" }).details | Where-Object { $_.name -eq "privateIPv4Address" }).value
+    })
+    if ($ips.Count -ne $tasks.Count) { Fail "could not read the private IP of every $EcsCoreService task" }
+    $definitions = @($tasks | ForEach-Object { $_.taskDefinitionArn } | Sort-Object -Unique)
+    if ($definitions.Count -ne 1) { Fail "$EcsCoreService tasks run different task definitions (deployment in progress?): $($definitions -join ', ')" }
+    $definition = (Invoke-Aws @("ecs", "describe-task-definition", "--task-definition", $definitions[0])).taskDefinition
+    $container = @($definition.containerDefinitions | Where-Object { $_.name -eq $EcsCoreService })[0]
+    $environment = @{}
+    foreach ($e in $container.environment) { $environment[$e.name] = $e.value }
+    $db = Split-JdbcUrl $environment["SPRING_DATASOURCE_URL"]
+    $containerInstances = @((Invoke-Aws (@("ecs", "describe-container-instances", "--cluster", $EcsCluster, "--container-instances") + @($tasks | ForEach-Object { $_.containerInstanceArn } | Sort-Object -Unique))).containerInstances)
+    $instanceTypes = @{}
+    foreach ($r in (Invoke-Aws (@("ec2", "describe-instances", "--instance-ids") + @($containerInstances | ForEach-Object { $_.ec2InstanceId }))).Reservations) {
+        foreach ($i in $r.Instances) { $instanceTypes[$i.InstanceId] = $i.InstanceType }
+    }
+    $hostOf = @{}
+    foreach ($c in $containerInstances) { $hostOf[$c.containerInstanceArn] = $c.ec2InstanceId }
+    $relay = @(@((Invoke-Aws @("autoscaling", "describe-auto-scaling-groups", "--auto-scaling-group-names", $EcsRelayAsg)).AutoScalingGroups).Instances |
+        Where-Object { $_.LifecycleState -eq "InService" } | ForEach-Object { $_.InstanceId })
+    if ($relay.Count -eq 0) { Fail "no InService instance in $EcsRelayAsg to relay SSM port forwarding" }
+    # 서버 조건: 값이 비밀이 아닌 일반 환경 변수 중 숫자를 움직이는 것만 남긴다. secrets는 이름도 남기지 않는다.
+    $settings = @($environment.Keys | Where-Object { $_ -eq "JAVA_TOOL_OPTIONS" -or $_ -match "HIKARI|TOMCAT" } | Sort-Object | ForEach-Object { "$_=$($environment[$_])" })
+    $lines = @("# ecs $EcsCluster/$EcsCoreService", "tasks=$($tasks.Count)")
+    for ($n = 0; $n -lt $tasks.Count; $n++) {
+        $instance = $hostOf[$tasks[$n].containerInstanceArn]
+        $lines += "task $($n + 1): $($ips[$n]) on $instance $($instanceTypes[$instance])"
+    }
+    $lines += "task definition: $($definition.family):$($definition.revision)"
+    $lines += "image: $($container.image)"
+    $lines += "task cpu/memory: $($definition.cpu)/$($definition.memory)"
+    $lines += $settings
+    $lines += "relay: $($relay[0]) ($EcsRelayAsg)"
+    $script:ecsTarget = [pscustomobject]@{
+        CoreIps = $ips; Image = $container.image; Relay = $relay[0]
+        DbHost = $db.Host; DbPort = $db.Port; Database = $db.Database; Conditions = ($lines -join [Environment]::NewLine)
+    }
+    $script:ecsTarget
+}
+
+# 중계 서버를 거쳐 targetHost:port를 이 PC의 빈 포트로 끌어온다. 통로가 응답하면 프로세스와 포트를 돌려준다.
+function Start-SsmForward([string]$targetHost, [int]$port) {
+    $target = Find-EcsTarget
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $listener.Start(); $local = $listener.LocalEndpoint.Port; $listener.Stop()
+    $log = Join-Path $runDir ("ssm-{0}-{1}-{2}" -f $targetHost.Split('.')[0], $port, $local)
+    $arguments = @("ssm", "start-session", "--region", $EcsRegion, "--target", $target.Relay,
+        "--document-name", "AWS-StartPortForwardingSessionToRemoteHost",
+        "--parameters", "host=$targetHost,portNumber=$port,localPortNumber=$local")
+    $process = Start-Process -FilePath (Get-Command aws).Source -ArgumentList $arguments -NoNewWindow -PassThru `
+        -RedirectStandardOutput "$log.log" -RedirectStandardError "$log.err"
+    # 플러그인은 세션이 열린 뒤에야 로컬 포트를 연다. 포트가 받으면 통로가 선 것이다.
+    for ($i = 0; $i -lt 60; $i++) {
+        if ($process.HasExited) { Fail "SSM port forwarding to ${targetHost}:$port via $($target.Relay) exited (see $log.err; SSM agent registered?)" }
+        $client = [Net.Sockets.TcpClient]::new()
+        try { $client.Connect("127.0.0.1", $local); return [pscustomobject]@{ Process = $process; Port = $local } }
+        catch { Start-Sleep -Milliseconds 500 }
+        finally { $client.Dispose() }
+    }
+    Stop-TunnelProcess $process
+    Fail "SSM port forwarding to ${targetHost}:$port did not open within 30s"
+}
+
+# Core 태스크 하나의 8080을 지표 주소로 연다. 실행 내내 열어 두고 Stop-ProdTunnel이 닫는다.
+function Start-EcsMetricsForward([string]$coreIp) {
+    $forward = Start-SsmForward $coreIp 8080
+    $script:prodTunnels += $forward.Process
+    $url = "http://127.0.0.1:$($forward.Port)"
+    for ($i = 0; $i -lt 30; $i++) {
+        if ($forward.Process.HasExited) { Fail "SSM port forwarding to ${coreIp}:8080 exited" }
+        try { Get-Text "$url/actuator/health" | Out-Null; return $url } catch { Start-Sleep -Milliseconds 500 }
+    }
+    Fail "Core ${coreIp}:8080 did not answer through SSM port forwarding within 15s"
+}
+
+function Get-PsqlCommand {
+    $command = Get-Command psql -ErrorAction SilentlyContinue
+    if ($command) { return $command.Source }
+    $found = Get-ChildItem "C:\Program Files\PostgreSQL\*\bin\psql.exe" -ErrorAction SilentlyContinue | Sort-Object { [int]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+    if ($found) { return $found.FullName }
+    Fail "psql not found; install the PostgreSQL client (ticket .agents/skills/core-capacity/production.md, ECS)"
+}
+
+# SQL마다 결과 한 줄 이상을 돌려준다. DB 통로는 조회할 때만 연다. Session Manager는 기본 20분 동안 데이터가 없으면 세션을 닫는데,
+# 03-3은 실행 직전과 직후에만 조회해 15분·확정 실행 사이에 닫히기 때문이다. 비밀번호는 psql 프로세스의 PGPASSWORD로만 넘긴다.
+function Invoke-EcsSql([string[]]$sqls) {
+    $target = Find-EcsTarget
+    if (-not $script:ecsDbPassword) { $script:ecsDbPassword = Get-EcsParameter $EcsDbPasswordParameter }
+    $psql = Get-PsqlCommand
+    $forward = Start-SsmForward $target.DbHost $target.DbPort
+    $arguments = @("host=127.0.0.1 port=$($forward.Port) dbname=$($target.Database) user=$EcsDbUser sslmode=require connect_timeout=10", "-At", "-F", ",")
+    foreach ($sql in $sqls) { $arguments += @("-c", $sql) }
+    $env:PGPASSWORD = $script:ecsDbPassword
+    try { $out = & $psql @arguments; $code = $LASTEXITCODE }
+    finally { Remove-Item env:PGPASSWORD -ErrorAction SilentlyContinue; Stop-TunnelProcess $forward.Process }
+    if ($code -ne 0) { Fail "psql through SSM port forwarding failed (exit $code)" }
+    @($out)
+}
+
+function Get-EcsJwtSecret { Get-EcsParameter $EcsJwtParameter }
+
+# Get-ProdPreflight와 같은 모양을 돌려준다. SQL은 Get-ProdPreflight의 bash와 같다(규모는 통계 추정치, 다음 회차는 PK 역순).
+function Get-EcsPreflight([switch]$Full, [switch]$FindPerformance) {
+    $target = Find-EcsTarget
+    $info = [ordered]@{
+        Image = $target.Image; CoreIps = $target.CoreIps; Commit = ($target.Image -split ':')[-1]
+        MembersEstimate = $null; OrdersEstimate = $null; MaxConnections = $null; LargePerformances = $null; NextPerformance = 0
+        Conditions = $target.Conditions
+    }
+    $sqls = @()
+    if ($Full) { $sqls += "select (select reltuples::bigint from pg_class where oid = 'members'::regclass), (select reltuples::bigint from pg_class where oid = 'orders'::regclass), current_setting('max_connections'), (select count(*) from performances where id between 920000001 and 929999999)" }
+    if ($FindPerformance) { $sqls += "select min(id) from performances where id between 920000001 and 929999999 and id > coalesce((select performance_id from orders where performance_id between 920000001 and 929999999 order by id desc limit 1), 0)" }
+    if ($sqls.Count -eq 0) { return [pscustomobject]$info }
+    $lines = @(Invoke-EcsSql $sqls)
+    if ($lines.Count -lt $sqls.Count) { Fail "unexpected preflight output from the production database" }
+    $at = 0
+    if ($Full) {
+        $db = $lines[$at] -split ','; $at++
+        if ($db.Count -lt 4) { Fail "could not read production database size: $($lines[0])" }
+        $info.MembersEstimate = [long]$db[0]; $info.OrdersEstimate = [long]$db[1]; $info.MaxConnections = [int]$db[2]; $info.LargePerformances = [int]$db[3]
+    }
+    if ($FindPerformance -and $lines[$at] -match '^\d+$') { $info.NextPerformance = [long]$lines[$at] }
+    [pscustomobject]$info
 }
