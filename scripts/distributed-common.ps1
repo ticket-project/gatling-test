@@ -31,6 +31,11 @@ function Resolve-WindowsCommandPath {
     )
 
     $windowsRoot = if ([string]::IsNullOrWhiteSpace($env:SystemRoot)) { "C:\Windows" } else { $env:SystemRoot }
+    # Windows 기본 경로를 PATH보다 먼저 본다. Git Bash에서 부르면 PATH 맨 앞의 GNU tar가 잡혀 "C:\..."의 "C:"를 원격
+    # 호스트로 읽고 압축에 실패했다(2026-11-17).
+    foreach ($candidate in @((Join-Path $windowsRoot "System32\$RelativePath"), (Join-Path $windowsRoot "Sysnative\$RelativePath"))) {
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
     return Resolve-CommandPath -Name $Name -Candidates @(
         (Join-Path $windowsRoot "System32\$RelativePath"),
         (Join-Path $windowsRoot "Sysnative\$RelativePath"),
