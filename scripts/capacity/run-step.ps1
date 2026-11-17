@@ -96,11 +96,13 @@ function Test-TunnelLost { $false }
 function Fail([string]$message) { Stop-ProdTunnel; Write-Host "ABORT: $message" -ForegroundColor Red; exit 2 }
 # 예상하지 못한 예외도 중단(2)으로 끝낸다. 그대로 두면 종료 코드 1(FAIL과 같은 값)이 되어 판정과 섞인다.
 trap { Fail "unexpected error: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))" }
+. (Join-Path $repo "scripts\distributed-common.ps1")
 # Start-Process -Wait는 자식 프로세스까지 기다린다. gradlew가 새로 띄운 Gradle 데몬은 계속 살아 있으므로 끝나지 않는다.
 # 띄운 프로세스만 기다린다. Handle을 먼저 읽어야 Windows PowerShell 5.1에서 ExitCode가 남는다.
+# 출력 핸들을 물려주지 않게 Start-Detached로 띄운다(distributed-common.ps1).
 # $abortFile이 생기면 $onAbort(원격 Gatling 정리 등)를 부르고 띄운 프로세스 트리를 끝낸다.
 function Invoke-Process([string]$file, [string[]]$arguments, [string]$out, [string]$err, [string]$abortFile = "", [scriptblock]$onAbort = $null) {
-    $p = Start-Process -FilePath $file -ArgumentList $arguments -WorkingDirectory $repo -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+    $p = Start-Detached $file $arguments $out $err $repo
     $null = $p.Handle
     while (-not $p.WaitForExit(1000)) {
         if ($abortFile -and (Test-Path $abortFile)) {

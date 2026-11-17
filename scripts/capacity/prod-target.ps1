@@ -127,8 +127,7 @@ function Start-ProdTunnel([string]$coreIp) {
     # Start-Process는 인수를 따옴표 없이 공백으로 잇는다. 공백이 든 인수(경로)만 따옴표로 감싼다.
     $arguments = @($SshOptions + @("-o", "ExitOnForwardFailure=yes", "-N", "-L", "127.0.0.1:${port}:${coreIp}:8080", $ProdHost) |
         ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } })
-    $tunnel = Start-Process -FilePath $SshCommand -ArgumentList $arguments -NoNewWindow -PassThru `
-        -RedirectStandardOutput (Join-Path $runDir "tunnel.log") -RedirectStandardError (Join-Path $runDir "tunnel.err")
+    $tunnel = Start-Detached $SshCommand $arguments (Join-Path $runDir "tunnel.log") (Join-Path $runDir "tunnel.err")
     $script:prodTunnels += $tunnel
     $url = "http://127.0.0.1:$port"
     for ($i = 0; $i -lt 30; $i++) {
@@ -266,8 +265,7 @@ function Start-SsmForward([string]$targetHost, [int]$port) {
     $arguments = @("ssm", "start-session", "--region", $EcsRegion, "--target", $target.Relay,
         "--document-name", "AWS-StartPortForwardingSessionToRemoteHost",
         "--parameters", "host=$targetHost,portNumber=$port,localPortNumber=$local")
-    $process = Start-Process -FilePath (Get-Command aws).Source -ArgumentList $arguments -NoNewWindow -PassThru `
-        -RedirectStandardOutput "$log.log" -RedirectStandardError "$log.err"
+    $process = Start-Detached (Get-Command aws).Source $arguments "$log.log" "$log.err"
     # 플러그인은 세션이 열린 뒤에야 로컬 포트를 연다. 포트가 받으면 통로가 선 것이다.
     for ($i = 0; $i -lt 60; $i++) {
         if ($process.HasExited) { Fail "SSM port forwarding to ${targetHost}:$port via $($target.Relay) exited (see $log.err; SSM agent registered?)" }

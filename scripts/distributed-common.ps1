@@ -3,6 +3,18 @@
 # Functions read the caller's script variables: $KeyPath, $LocalProjectDir, $RemoteProjectDir,
 # $SshCommand, $SshOptions, $ScpCommand, $ScpOptions, $TarCommand (Initialize-SshSession sets them).
 
+# Start-Process -NoNewWindow -Redirect* hands every inheritable handle of this PowerShell, including its own
+# stdout/stderr pipe, to the child (CreateProcess with bInheritHandles). A grandchild that outlives the run
+# (Gradle daemon, session-manager-plugin) then keeps that pipe open, and whoever reads this script through a
+# pipe (a wrapper's *>, an agent tool) never sees EOF and hangs (2026-11-18, ticket learning log L-48).
+# Clearing the inherit flag on the std handles does not help (PowerShell holds other duplicates), so start
+# cmd.exe through ShellExecute (no handle inheritance) and let cmd redirect to the files.
+# Arguments are joined with spaces as Start-Process does; callers quote arguments that contain spaces.
+function Start-Detached([string]$File, [string[]]$Arguments, [string]$Out, [string]$Err, [string]$WorkingDirectory = (Get-Location).Path) {
+    $line = '""' + $File + '" ' + ($Arguments -join ' ') + ' > "' + $Out + '" 2> "' + $Err + '""'
+    Start-Process -FilePath $env:ComSpec -ArgumentList "/d /s /c $line" -WorkingDirectory $WorkingDirectory -WindowStyle Hidden -PassThru
+}
+
 function Resolve-CommandPath {
     param(
         [string]$Name,
