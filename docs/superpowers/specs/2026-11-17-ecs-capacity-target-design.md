@@ -76,7 +76,7 @@ INVALID로 한다. 실행은 그대로 멈춘다. 지표 없이 긴 실행을 �
 - JWT: `aws ssm get-parameter --with-decryption`으로 `/ticket/prod/shared/JWT_SECRET`을 받아 토큰 생성에만 쓴다(지금처럼 메모리).
 - DB: 측정 계정 비밀번호를 SecureString `/ticket/prod/loadtest/DB_PASSWORD`(가칭)에서 받아, psql 프로세스에만 `PGPASSWORD` 환경
   변수로 넘기고 바로 지운다. 명령행·파일·화면에는 남기지 않는다.
-- 측정 계정 `loadtest_ro`(가칭): `members`·`orders`·`order_seats`·`performances` SELECT만. DB 규모 통계(`pg_class.reltuples`)와
+- 측정 계정 `loadtest_ro`(가칭): `members`·`orders`·`order_seats`·`performances`·`booking_performance_sales_policies`(판매 중 회차 고르기, P-034) SELECT만. DB 규모 통계(`pg_class.reltuples`)와
   `current_setting('max_connections')`는 기본 권한으로 읽힌다. 운영 DB 쓰기라 사용자가 만든다(SQL 초안은 Claude).
 
 ### 서버 조건 (`-CheckOnly`의 `server-conditions.txt`)

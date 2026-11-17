@@ -219,7 +219,7 @@ Gatling을 멈춘다(원격은 `pkill -f /tmp/capacity-<폴더>`). 증거 파일
 .\scripts\capacity\check-reuse.ps1 -From 920000001 -To 920000040
 ```
 
--CheckOnly가 알려 주는 `large performances`는 남은 개수가 아니라 전체 개수다.
+-CheckOnly가 알려 주는 `large performances on sale`은 쓰지 않은 회차 수가 아니라, 판매가 하루 넘게 남은 대형 회차 전체 수다(쓴 회차 포함).
 
 ## 측정 규칙
 

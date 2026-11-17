@@ -191,7 +191,7 @@ if ($Prod) {
     if (-not $PSBoundParameters.ContainsKey('JwtSecret')) { $JwtSecret = if ($Ecs) { Get-EcsJwtSecret } else { Get-ProdJwtSecret } }
     if (-not $CoreCommit) { $CoreCommit = $prodInfo.Commit.Substring(0, [Math]::Min(8, $prodInfo.Commit.Length)) }
     if ($PerformanceId -le 0) {
-        if ($prodInfo.NextPerformance -le 0) { Fail "no large performance is left after the last load-test order; seed more large performances" }
+        if ($prodInfo.NextPerformance -le 0) { Fail "no large performance on sale is left after the last load-test order; seed more large performances" }
         $PerformanceId = $prodInfo.NextPerformance
     }
     # 다른 PC나 예전(Oracle) 운영에서 남은 짧은 파일을 그대로 쓰면 회원이 겹쳐 비즈니스 거절로 회차를 버린다. 모자라면 다시 받는다.
@@ -208,7 +208,7 @@ if ($Prod) {
     Write-Utf8 (Join-Path $runDir "prod-conditions.json") ($prodConditions | ConvertTo-Json)
     $line = "prod: commit $CoreCommit, core up $($prodConditions.coreUptimeSeconds)s, performance $PerformanceId"
     if ($CheckOnly) {
-        $line += ", members ~$($prodInfo.MembersEstimate), orders ~$($prodInfo.OrdersEstimate), max_connections $($prodInfo.MaxConnections), large performances $($prodInfo.LargePerformances)"
+        $line += ", members ~$($prodInfo.MembersEstimate), orders ~$($prodInfo.OrdersEstimate), max_connections $($prodInfo.MaxConnections), large performances on sale $($prodInfo.LargePerformances)"
     }
     Write-Host $line
     if ($CheckOnly) { Stop-ProdTunnel; Write-Host "check: OK (no load sent)"; exit 0 }

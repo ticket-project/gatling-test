@@ -40,6 +40,9 @@ psqlq() {
 # 실행 전 점검. 운영 Core·DB는 사양이 낮아 점검이 측정을 흔들지 않게 최소로 한다(사용자 결정 2026-10-19, capacity-log P-020).
 # - 실행마다: Core 이미지(commit)·컨테이너 IP·free -m만 읽는다. DB에는 묻지 않는다(psql 컨테이너도 띄우지 않는다).
 # - -FindPerformance(-PerformanceId를 안 줬을 때): 다음 대형 회차 = 마지막 부하 주문의 회차 + 1.
+#   판매 기간 안의 회차만 고른다(capacity-log P-034, 2026-11-17). seed는 회차를 더한 시각부터 30일만 판매를 열어, 지난 회차를 고르면
+#   좌석 조회가 400(E3001)이다. 시간대가 KST·UTC 어느 쪽으로 저장됐든 측정 중에 닫히지 않게 하루 여유를 둔다.
+#   -Full의 대형 회차 수도 같은 기준(하루 넘게 판매가 남은 회차)으로 센다.
 #   주문을 PK 역순으로 읽다가 첫 부하 주문에서 멈춘다. 예전처럼 "주문이 없는 회차"를 NOT IN으로 찾으면
 #   orders에 performance_id로 시작하는 인덱스가 없어 실행마다 주문 500만 건을 다 읽었다.
 # - -Full(-CheckOnly): DB 규모는 통계 추정치(pg_class.reltuples)로 남긴다. count(*)는 표 전체를 읽는다.
@@ -56,12 +59,12 @@ echo "coreIp=$coreip"
 '@ + "`n"
     if ($Full) {
         $body += @'
-echo "db=$(psqlq "select (select reltuples::bigint from pg_class where oid = 'members'::regclass), (select reltuples::bigint from pg_class where oid = 'orders'::regclass), current_setting('max_connections'), (select count(*) from performances where id between 920000001 and 929999999)")"
+echo "db=$(psqlq "select (select reltuples::bigint from pg_class where oid = 'members'::regclass), (select reltuples::bigint from pg_class where oid = 'orders'::regclass), current_setting('max_connections'), (select count(*) from booking_performance_sales_policies where performance_id between 920000001 and 929999999 and order_closes_at > (now() at time zone 'Asia/Seoul') + interval '1 day')")"
 '@ + "`n"
     }
     if ($FindPerformance) {
         $body += @'
-echo "next=$(psqlq "select min(id) from performances where id between 920000001 and 929999999 and id > coalesce((select performance_id from orders where performance_id between 920000001 and 929999999 order by id desc limit 1), 0)")"
+echo "next=$(psqlq "select min(s.performance_id) from booking_performance_sales_policies s where s.performance_id between 920000001 and 929999999 and s.performance_id > coalesce((select performance_id from orders where performance_id between 920000001 and 929999999 order by id desc limit 1), 0) and s.order_opens_at < (now() at time zone 'UTC') and s.order_closes_at > (now() at time zone 'Asia/Seoul') + interval '1 day'")"
 '@ + "`n"
     }
     $body += @'
@@ -324,8 +327,8 @@ function Get-EcsPreflight([switch]$Full, [switch]$FindPerformance) {
         Conditions = $target.Conditions
     }
     $sqls = @()
-    if ($Full) { $sqls += "select (select reltuples::bigint from pg_class where oid = 'members'::regclass), (select reltuples::bigint from pg_class where oid = 'orders'::regclass), current_setting('max_connections'), (select count(*) from performances where id between 920000001 and 929999999)" }
-    if ($FindPerformance) { $sqls += "select min(id) from performances where id between 920000001 and 929999999 and id > coalesce((select performance_id from orders where performance_id between 920000001 and 929999999 order by id desc limit 1), 0)" }
+    if ($Full) { $sqls += "select (select reltuples::bigint from pg_class where oid = 'members'::regclass), (select reltuples::bigint from pg_class where oid = 'orders'::regclass), current_setting('max_connections'), (select count(*) from booking_performance_sales_policies where performance_id between 920000001 and 929999999 and order_closes_at > (now() at time zone 'Asia/Seoul') + interval '1 day')" }
+    if ($FindPerformance) { $sqls += "select min(s.performance_id) from booking_performance_sales_policies s where s.performance_id between 920000001 and 929999999 and s.performance_id > coalesce((select performance_id from orders where performance_id between 920000001 and 929999999 order by id desc limit 1), 0) and s.order_opens_at < (now() at time zone 'UTC') and s.order_closes_at > (now() at time zone 'Asia/Seoul') + interval '1 day'" }
     if ($sqls.Count -eq 0) { return [pscustomobject]$info }
     $lines = @(Invoke-EcsSql $sqls)
     if ($lines.Count -lt $sqls.Count) { Fail "unexpected preflight output from the production database" }
