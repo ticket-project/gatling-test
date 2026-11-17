@@ -38,7 +38,10 @@ param(
     # SSM 포트 포워딩으로 읽는다(prod-target.ps1 ECS 절). -CheckOnly는 부하 발생기 없이 된다. 이 PC에 AWS CLI·psql이 필요하다.
     [switch]$Ecs,
     # -Prod 준비와 점검만 하고 부하는 보내지 않는다. Core EC2를 켠 뒤나 다른 PC에서 준비가 됐는지 볼 때 쓴다.
-    [switch]$CheckOnly
+    [switch]$CheckOnly,
+    # 이 값보다 큰 부하는 -AllowHighLoad 없이는 거부한다. 2026-11-17 감싼 스크립트가 "40,80"을 4080으로 넘겼다(학습 기록 L-44).
+    [double]$MaxUsersPerSecond = 500,
+    [switch]$AllowHighLoad
 )
 
 # 03 고정 조건(CoreAdmissionCapacitySimulation) 한 단계를 콘솔 없이 실행하고 판정한다.
@@ -143,6 +146,9 @@ if ($Prod) {
     if ($CheckOnly -and -not $PSBoundParameters.ContainsKey('Label')) { $Label = "check" }
 } elseif ($CheckOnly) { Fail "-CheckOnly works only with -Prod" }
 if (-not $CheckOnly -and $UsersPerSecond -le 0) { Fail "-UsersPerSecond is required" }
+if (-not $CheckOnly -and $UsersPerSecond -gt $MaxUsersPerSecond -and -not $AllowHighLoad) {
+    Fail "-UsersPerSecond $UsersPerSecond is above $MaxUsersPerSecond. Check the value, or pass -AllowHighLoad"
+}
 if (-not $Prod -and $PerformanceId -le 0) { Fail "-PerformanceId is required" }
 # compose가 127.0.0.1에만 연 포트는 ::1(IPv6 localhost)로는 닿지 않고, Windows는 거절된 연결을 약 2초 재시도한다.
 # localhost를 쓰면 1초 지표 수집(타임아웃 2초)이 매번 실패하므로 주소를 127.0.0.1로 고정한다.
