@@ -99,6 +99,47 @@ Hikari·바쁜 스레드는 실행 중 최댓값이고, 2대일 때는 두 태�
 - **확인할 것**: 270~280 실행 시각의 RDS 1초 CPU(Enhanced Monitoring)와 Performance Insights 대기 이벤트, 태스크별 요청 수(ALB 대상별 요청 수).
 - **이 일지에서 고친 것 없음.**
 
+#### P-032 사후 분석(11-17 오후, 환경을 끈 뒤 기록으로)
+
+환경을 끈 뒤 RDS·Datadog에 남은 기록만으로 봤다. RDS를 다시 켜지 않았다.
+
+- **본 것**: CloudWatch RDS 1분 지표, Performance Insights(PI, SQL별·대기 이벤트별 DB 부하), RDS PostgreSQL 로그(`auto_explain`이
+  200ms 넘는 조회의 실행 계획을 남긴다. 파라미터 그룹 `ticket-core-pg18`에 이미 켜져 있었다), Datadog 주문 만료 지표와 APM SQL span.
+- **DB 부하의 절반은 사용자 요청이 아니라 주문 만료 worker의 조회 하나였다.** DB 부하는 동시에 일하던 세션 수의 평균이다.
+
+  | 구간(KST) | DB 부하 평균 | 그중 만료 조회 | RDS CPU(1분 최대) 평균 / 최대 |
+  | --- | --- | --- | --- |
+  | 1대 사다리 09:50~10:20 | 0.35 | 0.17(48%) | 23% / 49% |
+  | 2대 사다리 10:32~11:03 | 1.58 | 0.84(53%) | 44% / 83% |
+  | 2대 270~280 부근 10:40~10:55 | 1.45 | 0.78(54%) | 56% / 83% |
+
+  만료 조회는 `OrderRepository.findNextExpirableForUpdateSkipLocked`(`ExpirePendingOrdersUseCase`가 5초마다, Core마다, 만료할 주문
+  한 건마다 부른다, ticket-core `3d72940d`)다. 사용자 요청 SQL은 `COMMIT` 다음으로 모두 0.1 아래였다.
+- **실행 계획**: 이 조회에 맞는 인덱스가 없어, 회원·회차용 PENDING 부분 인덱스를 처음부터 끝까지 읽고 행마다 거른 뒤 id로 정렬한다
+  (`Index Cond` 없음, `Filter`만). 비용이 PENDING 주문 수에 비례한다. 로그에 남은 25건(200ms 넘은 것만)은 204~593ms였다.
+
+  ```text
+  Limit -> LockRows -> Sort (Sort Key: id)
+    -> Index Scan using uk_orders_pending_member_performance on orders
+         Filter: (expires_at <= ...) AND (id > '0') AND (status = 'PENDING')
+  ```
+
+- **호출 수**: 03-3 사용자는 주문 뒤 결제하지 않아 주문 대부분이 만료된다. 만료 처리는 분당 1,000~3,500건(2대 구간 최대 3,504건),
+  APM 표본 2,512건의 만료 조회 평균은 9.8ms(최대 276ms)였다. 초당 약 58번 × 10ms ≈ 0.6세션으로 PI 값과 크기가 맞는다.
+- **worker가 따라가지 못했다**: 만료 시각부터 실제 처리까지의 지연 최대가 1대 사다리 동안 5 → 69초, 2대 사다리 동안 최대 88초로 늘었다.
+- **잠금 대기는 없었다**: 측정 전 구간(09:50~11:05) PI 대기 이벤트에 `Lock:tuple`·`Lock:transactionid`가 한 번도 없다. 기다린 것은
+  CPU(평균 0.44), `IO:DataFileRead`(0.22), `Client:ClientRead`(0.13), `IO:WalSync`(0.09)다. `SKIP LOCKED`라 서버끼리 기다리지 않는다.
+  병목은 잠금이 아니라 "주문마다 PENDING 전체를 훑는 조회"와 "주문 한 건마다 찾기·왕복·커밋을 반복하는 구조"다.
+- **RDS 메모리도 모자랐다**: `db.t4g.micro`(1GB) 여유 메모리 80~100MB, 스왑 0.5 → 160MB. 10:57~11:06에는 만료 조회 대기의 대부분이
+  `IO:DataFileRead`(디스크 읽기)였다. CPU 크레딧 잔고는 측정 내내 0(unlimited 과금 구간).
+- **설명하지 못한 것**: 10:57~11:06에 RDS는 만료 조회를 계속 실행했는데 Datadog 만료 처리 건수는 0이다. 순회가 끝나지 않아 기록이
+  안 남았을 수 있다(추정). 만료 조회가 2대 1.5배의 원인인지는 고친 뒤 다시 재야 안다.
+- **다음(사용자 결정 11-17)**: RDS 사양은 그대로 두고 하나씩 바꿔 같은 조건(03-3, Core 2대)으로 다시 잰다. ① 만료 조회 전용 PENDING
+  부분 인덱스 ② 한 건씩 처리하는 구조 개선(배치 등).
+- **원자료**: `distributed-results-join/capacity/20261117-postanalysis-rds/`(`rds-cloudwatch-1m.tsv`, `pi-load-by-sql-1m.tsv`,
+  `pi-load-by-wait-1m.tsv`, `rds-postgresql-log.txt`, `datadog-order-expiration-1m.tsv`, `datadog-apm-orders-sql.tsv`). RDS 로그의
+  CloudWatch 보관은 7일(11-24 소멸)이라 받아 두었다.
+
 ### P-033 `-Ecs`에서 Core가 1대면 지표 주소가 첫 글자 `h`로 잘렸다(측정 도구, 고침)
 
 - `$MetricsUrls = if (...) { @(...) }`가 원소 하나를 문자열로 풀어 `$MetricsUrls[0]`이 `h`가 됐다. `-CheckOnly`가 "The remote name could not be resolved: 'h'"로
