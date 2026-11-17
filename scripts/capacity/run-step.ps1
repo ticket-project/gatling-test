@@ -184,7 +184,8 @@ if ($Prod) {
     $prodInfo = if ($Ecs) { Get-EcsPreflight -Full:$CheckOnly -FindPerformance:($PerformanceId -le 0) } else { Get-ProdPreflight -Full:$CheckOnly -FindPerformance:($PerformanceId -le 0) }
     Write-Utf8 (Join-Path $runDir "server-conditions.txt") $prodInfo.Conditions
     if (-not $metricsGiven) {
-        $MetricsUrls = if ($Ecs) { @($prodInfo.CoreIps | ForEach-Object { Start-EcsMetricsForward $_ }) } else { @(Start-ProdTunnel $prodInfo.CoreIp) }
+        # if 식의 결과를 그대로 넣으면 원소가 하나인 배열이 문자열로 풀려 $MetricsUrls[0]이 첫 글자가 된다(2026-11-17 Core 1대 -Ecs).
+        $MetricsUrls = @(if ($Ecs) { $prodInfo.CoreIps | ForEach-Object { Start-EcsMetricsForward $_ } } else { Start-ProdTunnel $prodInfo.CoreIp })
     }
     $sampleUrls = @($MetricsUrls | ForEach-Object { Get-SampleUrl $_ })
     if (-not $PSBoundParameters.ContainsKey('JwtSecret')) { $JwtSecret = if ($Ecs) { Get-EcsJwtSecret } else { Get-ProdJwtSecret } }
