@@ -238,7 +238,8 @@ function Find-EcsTarget {
         Where-Object { $_.LifecycleState -eq "InService" } | ForEach-Object { $_.InstanceId })
     if ($relay.Count -eq 0) { Fail "no InService instance in $EcsRelayAsg to relay SSM port forwarding" }
     # 서버 조건: 값이 비밀이 아닌 일반 환경 변수 중 숫자를 움직이는 것만 남긴다. secrets는 이름도 남기지 않는다.
-    $settings = @($environment.Keys | Where-Object { $_ -eq "JAVA_TOOL_OPTIONS" -or $_ -match "HIKARI|TOMCAT" } | Sort-Object | ForEach-Object { "$_=$($environment[$_])" })
+    # DD_PROFILING_*: 프로파일러를 켠 실행과 끈 실행을 섞어 비교하지 않으려고 남긴다(2026-11-18, ticket docs/operations.md).
+    $settings = @($environment.Keys | Where-Object { $_ -eq "JAVA_TOOL_OPTIONS" -or $_ -match "HIKARI|TOMCAT|DD_PROFILING" } | Sort-Object | ForEach-Object { "$_=$($environment[$_])" })
     $lines = @("# ecs $EcsCluster/$EcsCoreService", "tasks=$($tasks.Count)")
     for ($n = 0; $n -lt $tasks.Count; $n++) {
         $instance = $hostOf[$tasks[$n].containerInstanceArn]
