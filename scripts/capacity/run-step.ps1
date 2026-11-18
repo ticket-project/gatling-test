@@ -572,9 +572,17 @@ foreach ($key in ($b1.Keys | Sort-Object)) {
 if (-not (Test-Path (Join-Path $runDir "booking-evidence.json"))) { Fail "Gatling produced no booking-evidence.json (exit $gatlingExit, see gatling.log and gatling.err)" }
 $evidence = Get-Content (Join-Path $runDir "booking-evidence.json") -Raw | ConvertFrom-Json
 $admissions = @(Import-Csv (Join-Path $runDir "booking-admissions.csv") -Header epochSecond, count | Select-Object -Skip 1 | ForEach-Object { [int]$_.count })
-# 처음 두 초는 따로 본다. 원격 Gatling이 첫 초에 늦게 시작하면 그 초의 사용자가 둘째 초로 밀려 몰린다(2026-11-09 운영 40 u/s: 8+69, 18+58, 나머지 28초는 정확히 40).
-# 두 초의 합이 2초 분량을 넘지 않으면 시작 지연이고, 넘으면 아래에서 과다 주입으로 INVALID다.
-$inner = if ($admissions.Count -gt 3) { $admissions[2..($admissions.Count - 2)] } else { $admissions }
+# 출발 구간은 따로 본다. 원격 Gatling이 늦게 시작하면 밀린 사용자를 한 초에 몰아 넣는다(2026-11-09 운영 40 u/s: 8+69, 18+58,
+# 나머지 28초는 정확히 40. 2026-11-18 300 u/s: 8+120+455, 97+90+489처럼 셋째 초까지 밀렸다).
+# 처음 5초 안에서 기준을 넘는 첫 초까지를 출발 구간으로 뺀다. 그런 초가 없으면 첫 두 초를 뺀다(첫 초는 보통 일부만 찬다).
+# 출발 구간의 합이 구간 길이 분량을 넘지 않으면 시작 지연이고, 넘으면 아래에서 과다 주입으로 INVALID다.
+$tolerance = [Math]::Max($UsersPerSecond * $AdmissionTolerancePercent / 100, 2)
+$leadEnd = 1
+for ($i = 0; $i -lt [Math]::Min(5, $admissions.Count - 2); $i++) {
+    if ($admissions[$i] -gt $UsersPerSecond + $tolerance) { $leadEnd = [Math]::Max($i, 1); break }
+}
+$leadSum = if ($admissions.Count -gt 0) { ($admissions[0..([Math]::Min($leadEnd, $admissions.Count - 1))] | Measure-Object -Sum).Sum } else { 0 }
+$inner = if ($admissions.Count -gt $leadEnd + 2) { $admissions[($leadEnd + 1)..($admissions.Count - 2)] } else { $admissions }
 $minAdmit = ($inner | Measure-Object -Minimum).Minimum; $maxAdmit = ($inner | Measure-Object -Maximum).Maximum
 $samples = @(Import-Csv $metricsFile -Delimiter "`t" | Where-Object { $_.hikari_active -ne "TIMEOUT" -and $_.hikari_active })
 # 판정과 표에는 가장 바쁜 인스턴스 값을 쓴다(모든 샘플 줄의 최댓값). 인스턴스별 값은 summary.json server.instances에 남긴다.
@@ -626,13 +634,12 @@ $tailMedian = if ($tail.Count -gt 0) { $tail[[int][Math]::Floor($tail.Count / 2)
 
 # 유효성: 부하 발생기가 목표 속도로 사람을 넣었는가. Core가 막히면 입장은 일정하고 완료만 흔들린다.
 $invalid = @()
-# 낮은 부하에서는 초 경계 때문에 1~2명 흔들리는 것이 정상이라 ±2명까지는 허용한다.
-$tolerance = [Math]::Max($UsersPerSecond * $AdmissionTolerancePercent / 100, 2)
+# 낮은 부하에서는 초 경계 때문에 1~2명 흔들리는 것이 정상이라 ±2명까지는 허용한다($tolerance는 위 출발 구간에서 정했다).
 if ($minAdmit -lt $UsersPerSecond - $tolerance -or $maxAdmit -gt $UsersPerSecond + $tolerance) {
     $invalid += "admissions/s ranged $minAdmit..$maxAdmit (target $UsersPerSecond +-$tolerance): load generator did not inject steadily"
 }
-if ($admissions.Count -gt 3 -and ($admissions[0] + $admissions[1]) -gt 2 * $UsersPerSecond + $tolerance) {
-    $invalid += "first 2 seconds admitted $($admissions[0])+$($admissions[1]) (more than 2 x $UsersPerSecond +-$tolerance): load generator over-injected at start"
+if ($admissions.Count -gt 3 -and $leadSum -gt ($leadEnd + 1) * $UsersPerSecond + $tolerance) {
+    $invalid += "first $($leadEnd + 1) seconds admitted $($admissions[0..$leadEnd] -join '+') (more than $($leadEnd + 1) x $UsersPerSecond +-$tolerance): load generator over-injected at start"
 }
 if ($gcMax -gt 200) { $invalid += "load generator GC pause ${gcMax}ms" }
 if ($evidence.startedUsers -ne $users) { $invalid += "started $($evidence.startedUsers) of $users users" }
