@@ -629,6 +629,8 @@ if ($report) {
 # 마지막 입장 구간의 체류 중앙값을 본다. 30초 안에 응답 기준을 넘지 않아도 밀림이 쌓이면 더 긴 실행에서 무너진다(capacity-log 10-17).
 $results = @(Import-Csv (Join-Path $runDir "booking-results.csv") | Where-Object { $_.coreAdmittedAt })
 $admittedAt = @($results | ForEach-Object { [datetime]$_.coreAdmittedAt })
+# 첫·마지막 입장(UTC, 초 단위). Datadog 포화 판단의 시간 창이다(ticket core-capacity production.md "포화 판단").
+$injectionWindow = @($results | ForEach-Object { $_.coreAdmittedAt.Substring(0, 19) + "Z" } | Sort-Object | Select-Object -First 1 -Last 1)
 $injectionEnd = ($admittedAt | Measure-Object -Maximum).Maximum
 $leftAtEnd = @($results | Where-Object { $_.flowCompletedAt -and [datetime]$_.flowCompletedAt -gt $injectionEnd }).Count
 $tail = @($results | Where-Object { [datetime]$_.coreAdmittedAt -ge $injectionEnd.AddSeconds(-$TailWindowSeconds) -and $_.coreResidenceMillis } |
@@ -734,7 +736,7 @@ $summary = [ordered]@{
     verdict = $verdict; invalidReasons = $invalid; failReasons = $reasons
     client = [ordered]@{ successful = $evidence.successfulUsers; started = $evidence.startedUsers; technicalFailurePercent = $evidence.technicalFailurePercent
         overloaded = $evidence.overloadedUsers; residenceP95Ms = $evidence.p95CoreResidenceMillis; residenceP99Ms = $evidence.p99CoreResidenceMillis
-        maxActiveUsers = $evidence.maxObservedActiveUsers; admissionsPerSecondMin = $minAdmit; admissionsPerSecondMax = $maxAdmit; gatlingGcMaxPauseMs = $gcMax
+        maxActiveUsers = $evidence.maxObservedActiveUsers; injectionWindowUtc = $injectionWindow; admissionsPerSecondMin = $minAdmit; admissionsPerSecondMax = $maxAdmit; gatlingGcMaxPauseMs = $gcMax
         requests = $requests; leftAtInjectionEnd = $leftAtEnd; tailResidenceMedianMs = $tailMedian
         rejections = $rejections; minuteFailures = @($minuteFailures | Select-Object -First 20); duplicateSales = $duplicateSales }
     server = [ordered]@{ hikariActiveMax = $maxActiveConn; hikariPendingMax = $maxPending; tomcatBusyMax = $maxBusy; processCpuMax = $maxCpu; jitCompileSeconds = $jitSeconds; coreCpuMsPerUser = $cpuMsPerUser
