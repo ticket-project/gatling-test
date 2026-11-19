@@ -182,6 +182,9 @@ final class CoreBookingFlow {
                 .exec(doIf(CoreBookingFlow::canContinue).then(fetchSeatLayout()))
                 .exec(doIf(CoreBookingFlow::canContinue).then(refreshSeatStatus(false)))
                 .exec(selectSeatWithRetry(false))
+                // 좌석을 다 골랐으면 주문 전 고민 동안 좌석 알림을 받지 않는다(-DseatUnsubscribeAfterSelect, A2 "가", 2026-11-19).
+                .exec(doIf(session -> LoadTestConfig.seatUnsubscribeAfterSelect() && canContinue(session))
+                        .then(unsubscribeSeatSocket()))
                 .exec(doIf(CoreBookingFlow::canContinue).then(
                         pause(LoadTestConfig.bookingOrderThinkMin(), LoadTestConfig.bookingOrderThinkMax())
                 ))
@@ -287,6 +290,13 @@ final class CoreBookingFlow {
         final String admission = "batch".equals(LoadTestConfig.seatTopic()) && session.contains("admissionToken")
                 ? "X-Admission-Token:" + session.getString("admissionToken") + "\n" : "";
         return "SUBSCRIBE\nid:seats-0\ndestination:" + destination + "\n" + admission + "\n\u0000";
+    }
+
+    /** 구독만 끊고 연결은 둔다. 주문 뒤 연결 닫기는 그대로다. 구독 번호는 {@link #stompSubscribeSeats}와 같다. */
+    private static ChainBuilder unsubscribeSeatSocket() {
+        return doIf(session -> session.contains("seatSocketOpen") && session.getBoolean("seatSocketOpen")).then(
+                exec(ws("stomp unsubscribe seats", SEAT_SOCKET).sendText("UNSUBSCRIBE\nid:seats-0\n\n\u0000"))
+        );
     }
 
     private static ChainBuilder closeSeatSocket() {

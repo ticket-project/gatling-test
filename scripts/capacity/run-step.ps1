@@ -14,6 +14,8 @@ param(
     [string]$SeatStatusSource = "occupancy",
     [ValidateSet("batch", "legacy")]
     [string]$SeatTopic = "batch",
+    # 03-3에서 좌석 선택에 성공하면 좌석 알림 구독을 끊는다(A2 "가", 2026-11-19).
+    [switch]$SeatUnsubscribeAfterSelect,
     [string]$MemberIdsFile = "",
     [string]$JwtSecret = $env:LOADTEST_JWT_SECRET,
     [double]$AdmissionTolerancePercent = 15,
@@ -461,7 +463,8 @@ function Get-GatlingArgs([string]$project, [string]$dir, [string]$feeder, [strin
         "-DperformanceId=$PerformanceId", "-Dusers=1", "-DdurationSeconds=$DurationSeconds",
         "-DinjectionMode=constant-users-per-sec", "-DusersPerSecond=$UsersPerSecond", "-DtargetUsersPerSecond=$UsersPerSecond",
         "-DaccessTokenMode=tokens", "-DaccessTokensFile=$tokens", "-DconsoleRunId=$runId",
-        "-DseatStatusSource=$SeatStatusSource", "-DseatTopic=$SeatTopic")
+        "-DseatStatusSource=$SeatStatusSource", "-DseatTopic=$SeatTopic",
+        "-DseatUnsubscribeAfterSelect=$($SeatUnsubscribeAfterSelect.IsPresent.ToString().ToLowerInvariant())")
 }
 $startedAt = Get-Date
 if ($LoadHost) {

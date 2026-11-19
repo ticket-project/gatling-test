@@ -197,6 +197,7 @@ feeder는 `memberId,accessToken,seatId,admissionToken` 형식이며 사용자 �
   - 2026-11-09부터 기본은 좌석당 1비트 `GET /api/v1/performances/{performanceId}/seats/occupancy`다(`-DseatStatusSource=occupancy`). `data.available`(base64)을 풀어 배치도 좌석(seatId 오름차순)의 i번째 비트가 1이면 선택 가능으로 본다(한 바이트 안에서 앞 좌석이 최상위 비트). 고르는 규칙은 그대로이고 출처만 바뀐다. `data.seatCount`나 비트 길이가 배치도 좌석 수와 다르면 그 사용자를 기술 실패 `TECHNICAL_SEAT_OCCUPANCY_MISMATCH`로 센다.
   - occupancy가 없는 옛 Core는 `-DseatStatusSource=occupied -DseatTopic=legacy`로 같은 Gatling 빌드에서 돌려 전후를 비교한다. `run-step.ps1`은 `-SeatStatusSource occupied -SeatTopic legacy`로 넘긴다. 쓴 값은 `booking-run-config.json`의 `behavior.seatStatusSource`·`behavior.seatTopic`에 남는다.
 - 좌석 알림 연결 끊기: 주문을 만든 사용자는 결제로 넘어가므로 그 자리에서 WebSocket을 닫는다(2026-11-06). 주문이 실패하거나 이탈한 사용자는 흐름 끝에서 닫는다.
+  - `-DseatUnsubscribeAfterSelect=true`(run-step `-SeatUnsubscribeAfterSelect`)이면 좌석 선택에 성공한 직후 구독을 끊는다(`UNSUBSCRIBE id:seats-0`, 연결은 그대로). 좌석을 다 고른 사람은 주문 전 고민 동안 다른 좌석 변화를 받을 필요가 없다는 가정이다(A2 "가", 2026-11-19). 기본은 끔이고 운영 FE는 이렇게 하지 않으므로, 켠 결과는 "고르는 동안만 구독하는 클라이언트" 기준이다. 쓴 값은 `booking-run-config.json`의 `behavior.seatUnsubscribeAfterSelect`에 남는다.
 - 전체 해제: 주문 전에 이탈하는 사용자(`bookingDropoutPercent`, 기본 10%)는 `DELETE /api/v1/performances/{performanceId}/seats/select`로 선택을 모두 푼다. 결과는 `USER_DROPPED_BEFORE_ORDER`다.
 - 주문 취소: 주문을 만든 사용자 중 `bookingOrderCancelPercent`(기본 10%)가 `DELETE /api/v1/orders/{orderKey}`로 취소한다. 결과는 `USER_DROPPED_ORDER_CANCELED`다.
 

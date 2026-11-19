@@ -81,6 +81,7 @@ final class BookingRunConfigurationWriter {
                 .put("orderCancelPercent", LoadTestConfig.bookingOrderCancelPercent())
                 .put("seatStatusSource", LoadTestConfig.seatStatusSource())
                 .put("seatTopic", LoadTestConfig.seatTopic())
+                .put("seatUnsubscribeAfterSelect", LoadTestConfig.seatUnsubscribeAfterSelect())
                 .put("popularSeatPoolPercent", RealisticSeatSelection.popularSeatPoolPercent())
                 .put("popularSeatSelectionPercent", RealisticSeatSelection.popularSeatSelectionPercent())
                 .put("maxSeatSelectionAttempts", RealisticSeatSelection.maxDynamicAttempts());
