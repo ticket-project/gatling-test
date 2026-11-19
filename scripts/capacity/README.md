@@ -104,6 +104,9 @@ Gatling이 잰 응답 시간만으로는 Core의 한계인지 부하 발생기�
   가장 바쁜 인스턴스 값으로 판정하며, 인스턴스별 값은 `summary.json`의 `server.instances`에 남는다. 사용자당 Core CPU는
   모든 인스턴스 CPU의 합이고 JIT은 가장 덜 데워진 인스턴스 값이다. 이 PC가 각 Core의 8080에 닿아야 한다(보안 그룹 또는 터널).
   `-Prod`와 함께 주면 운영 호스트 터널 대신 이 주소들을 쓴다. ECS는 `-Ecs`가 태스크마다 주소를 연다.
+  ECS는 기본 서비스 `ticket-be`와 두 버전 비교용 `ticket-be-canary`의 태스크를 함께 잰다. `server.instances`에는 서버(EC2
+  인스턴스)·서비스·태스크 정의·커밋과 요청당 CPU(`cpuMsPerRequest`)가, `server.cpuPerRequestRatio`에는 인스턴스 ID 순서로 앞 서버
+  ÷ 뒤 서버 값이 남는다. 판정 방법은 ticket `docs/plans/core-cpu-ab-plan.md`에 있다.
 - `-LoadHost`: Gatling만 그 EC2에서 SSH로 돌린다. 토큰·피더 생성, 회차 검사, 1초 지표 수집, 판정은 이 PC에서 한다.
   실행마다 이 작업 트리를 EC2의 `-RemoteProjectDir`(기본 `~/gatling-test`)에 풀고, 토큰·피더를 `/tmp/capacity-<결과 폴더 이름>`에 올린다.
   끝나면 결과를 받아 오고 EC2의 그 폴더(토큰 포함)를 지운다. EC2에는 JWT secret이 가지 않는다. `-KeyPath`를 비우면 `ticket-test-key-01.pem`을 찾는다.

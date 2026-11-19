@@ -596,13 +596,25 @@ $maxBusy = Get-SampleMax $samples "tomcat_busy"
 $maxCpu = Get-SampleMax $samples "process_cpu"
 # 누적 카운터의 인스턴스별 실행 전후 차이.
 function Get-CounterDelta([int]$index, [string]$name) { (Get-Gauge $after[$index] $name) - (Get-Gauge $before[$index] $name) }
+# 라벨 조합마다 줄이 따로 있는 카운터(요청 수)는 모든 줄을 더한다.
+function Get-Total([string]$text, [string]$name) { ([regex]::Matches($text, "(?m)^$name\{[^}]*\} ([0-9.eE+-]+)") | ForEach-Object { [double]$_.Groups[1].Value } | Measure-Object -Sum).Sum }
 $instances = @(for ($i = 0; $i -lt $MetricsUrls.Count; $i++) {
     $rows = @($samples | Where-Object { [int]$_.instance -eq $i + 1 })
+    $cpuSeconds = (Get-CounterDelta $i "process_cpu_time_ns_total") / 1e9
+    $requests = (Get-Total $after[$i] "http_server_requests_seconds_count") - (Get-Total $before[$i] "http_server_requests_seconds_count")
+    # ECS면 이 서버(EC2 인스턴스)에 어느 서비스·버전이 돌았는지. 순서는 -MetricsUrl과 같다(prod-target.ps1 Find-EcsTarget).
+    $task = if ($prodInfo.CoreTasks) { $prodInfo.CoreTasks[$i] }
     [ordered]@{ metricsUrl = $MetricsUrls[$i]; hikariActiveMax = Get-SampleMax $rows "hikari_active"; hikariPendingMax = Get-SampleMax $rows "hikari_pending"
         tomcatBusyMax = Get-SampleMax $rows "tomcat_busy"; processCpuMax = Get-SampleMax $rows "process_cpu"
         jitCompileSeconds = [Math]::Round((Get-CounterDelta $i "jvm_compilation_time_ms_total") / 1000, 1)
-        coreCpuSeconds = [Math]::Round((Get-CounterDelta $i "process_cpu_time_ns_total") / 1e9, 3) }
+        coreCpuSeconds = [Math]::Round($cpuSeconds, 3); httpRequests = $requests
+        cpuMsPerRequest = $(if ($requests -gt 0) { [Math]::Round($cpuSeconds * 1000 / $requests, 3) } else { $null })
+        ec2InstanceId = $task.Instance; service = $task.Service; taskDefinition = $task.TaskDefinition; commit = $task.Commit }
 })
+# 두 버전 비교의 판정 값: EC2 인스턴스 ID 순서로 앞 서버 ÷ 뒤 서버의 요청당 CPU(ticket docs/plans/core-cpu-ab-plan.md "판정").
+# 맞바꾸기 전 비율 r2, 맞바꾼 뒤 비율 r3에서 새 버전 효과는 √(r3 ÷ r2) 또는 그 역수다(새 버전이 어느 서버에 먼저 있었는지에 따라).
+$byInstance = @($instances | Where-Object { $_.ec2InstanceId -and $_.cpuMsPerRequest } | Sort-Object { $_.ec2InstanceId })
+$cpuRatio = if ($byInstance.Count -eq 2) { [Math]::Round($byInstance[0].cpuMsPerRequest / $byInstance[1].cpuMsPerRequest, 4) } else { $null }
 # 데워졌는지와 사용자 한 명의 Core CPU. 실행 중 JIT 컴파일이 3초를 넘으면 JIT이 아직 CPU를 써서 숫자가 부풀려진다(capacity-log 10-22, P-005).
 # JIT은 가장 덜 데워진 인스턴스 값, 사용자당 CPU는 모든 인스턴스 CPU의 합을 사용자 수로 나눈 값이다.
 $jitSeconds = ($instances | ForEach-Object { $_.jitCompileSeconds } | Measure-Object -Maximum).Maximum
@@ -740,7 +752,7 @@ $summary = [ordered]@{
         requests = $requests; leftAtInjectionEnd = $leftAtEnd; tailResidenceMedianMs = $tailMedian
         rejections = $rejections; minuteFailures = @($minuteFailures | Select-Object -First 20); duplicateSales = $duplicateSales }
     server = [ordered]@{ hikariActiveMax = $maxActiveConn; hikariPendingMax = $maxPending; tomcatBusyMax = $maxBusy; processCpuMax = $maxCpu; jitCompileSeconds = $jitSeconds; coreCpuMsPerUser = $cpuMsPerUser
-        metricTimeouts = $timeouts; postgresWal = $wal; instances = $instances }
+        metricTimeouts = $timeouts; postgresWal = $wal; cpuPerRequestRatio = $cpuRatio; instances = $instances }
     coreRequests = $core
 }
 Write-Utf8 (Join-Path $runDir "summary.json") ($summary | ConvertTo-Json -Depth 6)

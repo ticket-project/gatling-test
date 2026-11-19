@@ -175,6 +175,8 @@ function Wait-CoreRecovered([string]$url, [string]$sampleUrl) {
 $EcsRegion = "ap-northeast-2"
 $EcsCluster = "ticket"
 $EcsCoreService = "ticket-be"
+# 두 버전 동시 비교 때 Core 한 대가 도는 서비스(ticket ops/terraform core_canary, docs/plans/core-cpu-ab-plan.md P1). 없으면 기본 서비스만 잰다.
+$EcsCanaryService = "ticket-be-canary"
 $EcsRelayAsg = "ticket-misc-asg"
 $EcsJwtParameter = "/ticket/prod/shared/JWT_SECRET"
 # 측정 도구의 DB 조회는 모두 읽기라 앱 계정 대신 읽기 전용 측정 계정을 쓴다(SELECT: members, orders, order_seats, performances).
@@ -205,16 +207,24 @@ function Split-JdbcUrl([string]$url) {
 # 지금 도는 Core 태스크(IP, 태스크 정의, 올라간 서버)와 중계 서버, DB 주소를 찾는다. 한 실행에 한 번만 묻는다.
 function Find-EcsTarget {
     if ($script:ecsTarget) { return $script:ecsTarget }
-    $arns = @((Invoke-Aws @("ecs", "list-tasks", "--cluster", $EcsCluster, "--service-name", $EcsCoreService, "--desired-status", "RUNNING")).taskArns)
-    if ($arns.Count -eq 0) { Fail "no running $EcsCoreService task in cluster $EcsCluster (terraform apply -var on=true?)" }
-    $tasks = @((Invoke-Aws (@("ecs", "describe-tasks", "--cluster", $EcsCluster, "--tasks") + $arns)).tasks | Sort-Object taskArn)
+    # 기본 서비스와 비교용 서비스의 태스크를 함께 찾는다. 비교용 서비스가 없을 수 있어 서비스 이름 대신 태스크의 group으로 고른다.
+    $arns = @((Invoke-Aws @("ecs", "list-tasks", "--cluster", $EcsCluster, "--desired-status", "RUNNING")).taskArns)
+    $groups = @("service:$EcsCoreService", "service:$EcsCanaryService")
+    $tasks = @(if ($arns.Count -gt 0) { (Invoke-Aws (@("ecs", "describe-tasks", "--cluster", $EcsCluster, "--tasks") + $arns)).tasks | Where-Object { $groups -contains $_.group } | Sort-Object group, taskArn })
+    if ($tasks.Count -eq 0) { Fail "no running $EcsCoreService task in cluster $EcsCluster (terraform apply -var on=true?)" }
     $ips = @(foreach ($t in $tasks) {
         (@($t.attachments | Where-Object { $_.type -eq "ElasticNetworkInterface" }).details | Where-Object { $_.name -eq "privateIPv4Address" }).value
     })
     if ($ips.Count -ne $tasks.Count) { Fail "could not read the private IP of every $EcsCoreService task" }
-    $definitions = @($tasks | ForEach-Object { $_.taskDefinitionArn } | Sort-Object -Unique)
-    if ($definitions.Count -ne 1) { Fail "$EcsCoreService tasks run different task definitions (deployment in progress?): $($definitions -join ', ')" }
-    $definition = (Invoke-Aws @("ecs", "describe-task-definition", "--task-definition", $definitions[0])).taskDefinition
+    # 서비스 하나 안에서 버전이 둘이면 배포 중이다. 서비스끼리 다른 것은 두 버전 비교라 괜찮다.
+    foreach ($g in ($tasks | Group-Object group)) {
+        $defs = @($g.Group | ForEach-Object { $_.taskDefinitionArn } | Sort-Object -Unique)
+        if ($defs.Count -ne 1) { Fail "$($g.Name) tasks run different task definitions (deployment in progress?): $($defs -join ', ')" }
+    }
+    $definitions = @($tasks | ForEach-Object { $_.taskDefinitionArn } | Select-Object -Unique)
+    $definitionOf = @{}
+    foreach ($arn in $definitions) { $definitionOf[$arn] = (Invoke-Aws @("ecs", "describe-task-definition", "--task-definition", $arn)).taskDefinition }
+    $definition = $definitionOf[$definitions[0]]
     $container = @($definition.containerDefinitions | Where-Object { $_.name -eq $EcsCoreService })[0]
     $environment = @{}
     foreach ($e in $container.environment) { $environment[$e.name] = $e.value }
@@ -239,19 +249,34 @@ function Find-EcsTarget {
     if ($relay.Count -eq 0) { Fail "no InService instance in $EcsRelayAsg to relay SSM port forwarding" }
     # 서버 조건: 값이 비밀이 아닌 일반 환경 변수 중 숫자를 움직이는 것만 남긴다. secrets는 이름도 남기지 않는다.
     # DD_PROFILING_*: 프로파일러를 켠 실행과 끈 실행을 섞어 비교하지 않으려고 남긴다(2026-11-18, ticket docs/operations.md).
-    $settings = @($environment.Keys | Where-Object { $_ -eq "JAVA_TOOL_OPTIONS" -or $_ -match "HIKARI|TOMCAT|DD_PROFILING" } | Sort-Object | ForEach-Object { "$_=$($environment[$_])" })
+    # DD_TRACE_*: 추적 범위를 바꾼 버전과 비교할 때 어느 쪽인지 남긴다(ticket docs/plans/core-cpu-ab-plan.md D4).
+    $imageOf = @{}
     $lines = @("# ecs $EcsCluster/$EcsCoreService", "tasks=$($tasks.Count)")
+    $definitionLines = @()
+    foreach ($arn in $definitions) {
+        $d = $definitionOf[$arn]
+        $c = @($d.containerDefinitions | Where-Object { $_.name -eq $EcsCoreService })[0]
+        $imageOf[$arn] = $c.image
+        $envs = @{}
+        foreach ($e in $c.environment) { $envs[$e.name] = $e.value }
+        $definitionLines += "task definition: $($d.family):$($d.revision)"
+        $definitionLines += "image: $($c.image)"
+        $definitionLines += "task cpu/memory: $($d.cpu)/$($d.memory)"
+        $definitionLines += @($envs.Keys | Where-Object { $_ -eq "JAVA_TOOL_OPTIONS" -or $_ -match "HIKARI|TOMCAT|DD_PROFILING|DD_TRACE" } | Sort-Object | ForEach-Object { "$_=$($envs[$_])" })
+    }
+    # 두 버전 비교는 서버(EC2 인스턴스)별로 어느 버전이 돌았는지가 판정에 들어간다.
+    $coreTasks = @()
     for ($n = 0; $n -lt $tasks.Count; $n++) {
         $instance = $hostOf[$tasks[$n].containerInstanceArn]
-        $lines += "task $($n + 1): $($ips[$n]) on $instance $($instanceTypes[$instance])"
+        $d = $definitionOf[$tasks[$n].taskDefinitionArn]
+        $service = $tasks[$n].group -replace '^service:', ''
+        $lines += "task $($n + 1): $($ips[$n]) on $instance $($instanceTypes[$instance]) $service $($d.family):$($d.revision)"
+        $coreTasks += [pscustomobject]@{ Instance = $instance; Service = $service; TaskDefinition = "$($d.family):$($d.revision)"; Commit = ($imageOf[$tasks[$n].taskDefinitionArn] -split ':')[-1] }
     }
-    $lines += "task definition: $($definition.family):$($definition.revision)"
-    $lines += "image: $($container.image)"
-    $lines += "task cpu/memory: $($definition.cpu)/$($definition.memory)"
-    $lines += $settings
+    $lines += $definitionLines
     $lines += "relay: $($relay[0]) ($EcsRelayAsg)"
     $script:ecsTarget = [pscustomobject]@{
-        CoreIps = $ips; Image = $container.image; Relay = $relay[0]
+        CoreIps = $ips; CoreTasks = $coreTasks; Image = $container.image; Relay = $relay[0]
         DbHost = $db.Host; DbPort = $db.Port; Database = $db.Database; Conditions = ($lines -join [Environment]::NewLine)
     }
     $script:ecsTarget
@@ -321,7 +346,7 @@ function Get-EcsJwtSecret { Get-EcsParameter $EcsJwtParameter }
 function Get-EcsPreflight([switch]$Full, [switch]$FindPerformance) {
     $target = Find-EcsTarget
     $info = [ordered]@{
-        Image = $target.Image; CoreIps = $target.CoreIps; Commit = ($target.Image -split ':')[-1]
+        Image = $target.Image; CoreIps = $target.CoreIps; CoreTasks = $target.CoreTasks; Commit = ($target.Image -split ':')[-1]
         MembersEstimate = $null; OrdersEstimate = $null; MaxConnections = $null; LargePerformances = $null; NextPerformance = 0
         Conditions = $target.Conditions
     }
