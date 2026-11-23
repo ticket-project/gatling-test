@@ -110,8 +110,15 @@ Gatling이 잰 응답 시간만으로는 Core의 한계인지 부하 발생기�
 - `-LoadHost`: Gatling만 그 EC2에서 SSH로 돌린다. 토큰·피더 생성, 회차 검사, 1초 지표 수집, 판정은 이 PC에서 한다.
   실행마다 이 작업 트리를 EC2의 `-RemoteProjectDir`(기본 `~/gatling-test`)에 풀고, 토큰·피더를 `/tmp/capacity-<결과 폴더 이름>`에 올린다.
   끝나면 결과를 받아 오고 EC2의 그 폴더(토큰 포함)를 지운다. EC2에는 JWT secret이 가지 않는다. `-KeyPath`를 비우면 `ticket-test-key-01.pem`을 찾는다.
-  EC2에 Java 21이 없으면 설치한다(부하 발생기는 측정할 때만 켜므로 새 인스턴스일 수 있다).
-  이 EC2의 Datadog 호스트 이름은 `loadgen-1`이다. 부하 발생기 CPU·네트워크는 대시보드 `[loadtest] 부하 테스트 한 화면`에서 Core와 나란히 본다.
+  EC2에 Java 21이 없으면 설치하고, Gatling 코드를 미리 컴파일한다(부하 발생기는 측정할 때만 켜므로 새 인스턴스일 수 있다).
+  부하 발생기 CPU는 `vmstat.txt`(1초)로 받아 주입 구간의 idle 최솟값·평균, 실행 대기열 최댓값을 `summary.json`의
+  `client.loadGenerators`에 남긴다. 판정에는 쓰지 않는다. c6i.xlarge 한 대는 03-3 370 u/s에서 포화해 클라이언트 쪽 응답 시간이 부풀었다.
+  여러 대면 쉼표로 잇는다(`-LoadHost "ubuntu@<IP1>,ubuntu@<IP2>"`). 부하를 대수로 나누고(부하 × 초가 대수로 나눠떨어져야 한다),
+  토큰·피더를 연속 구간으로 나눠 올리고, 첫 EC2 시계로 30초 뒤에 함께 주입을 시작한다. 결과는 `load-<번호>` 폴더에 받고
+  판정이 읽는 파일(`booking-evidence.json`, 초별 입장·완료, `booking-results.csv`, `request-minutes.csv`)을 실행 폴더에 합친다.
+  HTML 리포트는 대수마다 따로 있다(Gatling 3.15 `--reports-only`는 폴더의 `simulation.log` 하나만 읽는다). 요청별 p95·p99는
+  대수별 값의 최댓값으로 판정한다. 합친 분포의 백분위는 대수별 백분위 사이에 있으므로 기준이 느슨해지지 않는다.
+  첫 EC2의 Datadog 호스트 이름은 `loadgen-1`이다. 부하 발생기 CPU·네트워크는 대시보드 `[loadtest] 부하 테스트 한 화면`에서 Core와 나란히 본다.
 - `-CoreCommit`: `reset-local.ps1`이 기록하지 않는 대상의 Core commit이다. `steps.md`의 commit 칸과 `summary.json`에 쓴다.
 
 순서는 이렇다.

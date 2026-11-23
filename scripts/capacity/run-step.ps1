@@ -26,6 +26,8 @@ param(
     # 다른 인스턴스가 답해 숫자가 섞인다(ticket 스케일 아웃 결정 D4-2). -Prod에서 주면 터널 대신 이 주소들을 쓴다.
     [string]$MetricsUrl = "",
     # 원격 부하 발생기(ubuntu@IP). 준비·지표 수집·판정은 이 PC에서 하고 Gatling만 그 EC2에서 SSH로 돌린다.
+    # 여러 대면 쉼표로 잇는다("ubuntu@a,ubuntu@b"). 부하·토큰·피더를 대수로 나눠 같은 시각에 시작하고 결과를 합쳐 판정한다.
+    # 한 대(c6i.xlarge)는 370 u/s에서 CPU가 포화해 클라이언트 쪽 응답 시간이 부풀었다(capacity-log 2026-11-23).
     [string]$LoadHost = "",
     [string]$KeyPath = "",
     [string]$RemoteProjectDir = "~/gatling-test",
@@ -138,6 +140,58 @@ function Get-SampleUrl([string]$base) {
     Write-Host "warning: filtered metrics miss $($missing -join ', '); sampling the full /actuator/prometheus"
     "$base/actuator/prometheus"
 }
+# 여러 부하 발생기의 결과(load-<번호> 폴더)를 판정이 읽는 파일로 실행 폴더에 합친다.
+# HTML 리포트는 합치지 않는다. Gatling 3.15 --reports-only는 폴더의 simulation.log 하나만 읽는다(2026-11-23 두 로그를 한 폴더에 두고 확인).
+# 요청별 p95·p99는 분석에서 대수별 리포트 값의 최댓값을 쓴다. 합친 분포의 백분위는 대수별 백분위의 최솟값과 최댓값 사이에 있으므로
+# 최댓값으로 판정하면 기준이 느슨해지지 않는다. 1분 구간 응답 시간도 같은 이유로 최댓값이다.
+function Merge-LoadResults([string[]]$dirs) {
+    # 초별 입장·완료 수는 같은 초끼리 더한다.
+    foreach ($name in "booking-admissions.csv", "booking-completions.csv") {
+        $sum = @{}
+        foreach ($d in $dirs) { foreach ($r in Import-Csv (Join-Path $d $name)) { $sum[$r.epochSecond] = [long]$sum[$r.epochSecond] + [long]$r.count } }
+        Write-Utf8 (Join-Path $runDir $name) ((@("epochSecond,count") + @($sum.Keys | Sort-Object { [long]$_ } | ForEach-Object { "$_,$($sum[$_])" })) -join "`n")
+    }
+    $lines = @(Get-Content -Encoding UTF8 (Join-Path $dirs[0] "booking-results.csv") -TotalCount 1)
+    foreach ($d in $dirs) { $lines += @(Get-Content -Encoding UTF8 (Join-Path $d "booking-results.csv") | Select-Object -Skip 1) }
+    Write-Utf8 (Join-Path $runDir "booking-results.csv") ($lines -join "`n")
+    $minutes = @{}
+    foreach ($d in $dirs) {
+        $file = Join-Path $d "request-minutes.csv"
+        if (-not (Test-Path $file)) { continue }
+        foreach ($r in Import-Csv $file) {
+            $key = "$($r.epochMinute),$($r.request)"
+            if ($minutes.ContainsKey($key)) {
+                $m = $minutes[$key]; $m.count += [int]$r.count
+                $m.p95Ms = [Math]::Max($m.p95Ms, [int]$r.p95Ms); $m.p99Ms = [Math]::Max($m.p99Ms, [int]$r.p99Ms)
+            } else { $minutes[$key] = @{ minute = [long]$r.epochMinute; request = $r.request; count = [int]$r.count; p95Ms = [int]$r.p95Ms; p99Ms = [int]$r.p99Ms } }
+        }
+    }
+    Write-Utf8 (Join-Path $runDir "request-minutes.csv") ((@("epochMinute,request,count,p95Ms,p99Ms") +
+        @($minutes.Values | Sort-Object { $_.minute }, { $_.request } | ForEach-Object { "$($_.minute),$($_.request),$($_.count),$($_.p95Ms),$($_.p99Ms)" })) -join "`n")
+    # 사용자 수는 더하고 비율·초당 최댓값·체류 백분위는 합친 파일에서 다시 센다(BookingEvidenceRecorder와 같은 최근접 순위).
+    # 동시 사용자 최댓값은 대수별 최고점이 같은 순간이 아닐 수 있어 합이 상한이다.
+    $parts = @($dirs | ForEach-Object { Get-Content (Join-Path $_ "booking-evidence.json") -Raw | ConvertFrom-Json })
+    $evidence = [ordered]@{}
+    foreach ($p in $parts[0].PSObject.Properties) { $evidence[$p.Name] = $p.Value }
+    foreach ($n in "startedUsers", "terminalUsers", "missingTerminalResults", "successfulUsers", "technicalFailureUsers", "businessRejectedUsers",
+        "overloadedUsers", "userDroppedUsers", "seatSelectionConflictAttempts", "queueTimeouts", "maxObservedActiveUsers") {
+        $evidence[$n] = ($parts | ForEach-Object { [long]$_.$n } | Measure-Object -Sum).Sum
+    }
+    $started = [double]$evidence.startedUsers
+    $evidence.technicalFailurePercent = if ($started -gt 0) { $evidence.technicalFailureUsers * 100.0 / $started } else { 0.0 }
+    $evidence.queueTimeoutPercent = if ($started -gt 0) { $evidence.queueTimeouts * 100.0 / $started } else { 0.0 }
+    $evidence.maxObservedCoreAdmissionsPerSecond = (Import-Csv (Join-Path $runDir "booking-admissions.csv") | ForEach-Object { [long]$_.count } | Measure-Object -Maximum).Maximum
+    $evidence.maxObservedSuccessfulCompletionsPerSecond = (Import-Csv (Join-Path $runDir "booking-completions.csv") | ForEach-Object { [long]$_.count } | Measure-Object -Maximum).Maximum
+    $residence = @(Import-Csv (Join-Path $runDir "booking-results.csv") | Where-Object { $_.coreResidenceMillis } | ForEach-Object { [long]$_.coreResidenceMillis } | Sort-Object)
+    if ($residence.Count -gt 0) {
+        $evidence.averageCoreResidenceMillis = [long][Math]::Round(($residence | Measure-Object -Average).Average)
+        $evidence.p95CoreResidenceMillis = $residence[[Math]::Max(0, [int][Math]::Ceiling($residence.Count * 0.95) - 1)]
+        $evidence.p99CoreResidenceMillis = $residence[[Math]::Max(0, [int][Math]::Ceiling($residence.Count * 0.99) - 1)]
+    }
+    $evidence.nodeIndex = $null
+    $evidence.nodes = $dirs.Count
+    Write-Utf8 (Join-Path $runDir "booking-evidence.json") ($evidence | ConvertTo-Json)
+}
 
 # --- 대상과 입력 확인 ----------------------------------------------------------------------------
 if ($Ecs) { $Prod = [switch]::Present }
@@ -167,7 +221,14 @@ $coreUri = [Uri]$CoreUrl
 $isLocal = @("localhost", "127.0.0.1", "::1") -contains $coreUri.Host
 if (-not $isLocal -and -not $OperationalConfirmation) { Fail "non-local target requires -OperationalConfirmation" }
 if (-not $isLocal -and -not $MemberIdsFile) { Fail "non-local target requires -MemberIdsFile (real ACTIVE member ids)" }
-$users = [int][Math]::Ceiling($UsersPerSecond * $DurationSeconds)
+$LoadHosts = @($LoadHost -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$hostCount = [Math]::Max(1, $LoadHosts.Count)
+# 부하 발생기마다 UsersPerSecond / 대수로 같은 시간 넣는다. 나눠떨어지지 않으면 대수마다 사용자 수가 어긋나 시작 사용자 수 검사가 INVALID가 된다.
+$hostUsers = [int][Math]::Ceiling($UsersPerSecond / $hostCount * $DurationSeconds)
+$users = $hostUsers * $hostCount
+if ($hostCount -gt 1 -and -not $CheckOnly -and [Math]::Abs($UsersPerSecond * $DurationSeconds / $hostCount - $hostUsers) -gt 1e-9) {
+    Fail "-UsersPerSecond $UsersPerSecond x $DurationSeconds s does not split evenly over $hostCount load generators"
+}
 $simulation = if ($isRealistic) { "CoreRealisticUserMixSimulation" } else { "CoreAdmissionCapacitySimulation" }
 $bookingScenario = if ($isRealistic) { "CORE_REALISTIC_USER_MIX" } else { "CORE_ADMISSION_CAPACITY" }
 
@@ -320,21 +381,41 @@ $remoteDir = ""
 if ($LoadHost) {
     # -Prod면 운영 준비에서 이미 SSH 세션을 만들었다(같은 키).
     if (-not $Prod) { . (Join-Path $repo "scripts\distributed-common.ps1"); $LocalProjectDir = $repo }
-    try {
-        if (-not $Prod) { Initialize-SshSession -RunDir $runDir }
-        # 부하 발생기 EC2는 측정할 때만 켠다. Java 21이 없으면(새 인스턴스) 설치한다. 설치는 디스크에 남는다.
-        & $SshCommand @SshOptions $LoadHost 'v=$(java -version 2>&1 | head -1 | grep -oE [0-9]+ | head -1); [ ${v:-0} -ge 21 ] || (sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openjdk-21-jdk-headless >/dev/null)'
-        if ($LASTEXITCODE -ne 0) { throw "Java 21 install failed" }
-        $archive = New-ProjectArchive -RunDir $runDir
-        Sync-RemoteProject -HostName $LoadHost -ArchivePath $archive -StartedAt $stamp
-        Remove-Item $archive
-        Test-RemoteProject -HostName $LoadHost
-    } catch { Fail "load generator $LoadHost is not ready: $($_.Exception.Message)" }
     $remoteDir = "/tmp/capacity-" + (Split-Path $runDir -Leaf)
-    & $SshCommand @SshOptions $LoadHost "mkdir -p $remoteDir"
-    if ($LASTEXITCODE -ne 0) { Fail "could not create $remoteDir on $LoadHost" }
-    & $ScpCommand @ScpOptions $tokensFile $feederFile "${LoadHost}:$remoteDir/"
-    if ($LASTEXITCODE -ne 0) { Fail "could not upload tokens and feeder to $LoadHost" }
+    # 여러 대면 토큰·피더를 연속 구간으로 나눠 i번째 구간을 i번째 부하 발생기에 같은 파일 이름으로 올린다(회원이 겹치지 않는다).
+    $tokenLines = @(Get-Content $tokensFile)
+    $feederLines = @(Get-Content $feederFile)
+    $archive = $null
+    for ($i = 0; $i -lt $hostCount; $i++) {
+        $h = $LoadHosts[$i]
+        try {
+            if (-not $Prod -and -not $archive) { Initialize-SshSession -RunDir $runDir }
+            # 부하 발생기 EC2는 측정할 때만 켠다. Java 21이 없으면(새 인스턴스) 설치한다. 설치는 디스크에 남는다.
+            & $SshCommand @SshOptions $h 'v=$(java -version 2>&1 | head -1 | grep -oE [0-9]+ | head -1); [ ${v:-0} -ge 21 ] || (sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openjdk-21-jdk-headless >/dev/null)'
+            if ($LASTEXITCODE -ne 0) { throw "Java 21 install failed" }
+            if (-not $archive) { $archive = New-ProjectArchive -RunDir $runDir }
+            Sync-RemoteProject -HostName $h -ArchivePath $archive -StartedAt $stamp
+            Test-RemoteProject -HostName $h
+            # 미리 컴파일해 둔다. 새 인스턴스의 첫 gradlew는 배포판·의존성 내려받기와 컴파일로 수 분이 걸려 예약한 시작 시각을 놓친다.
+            & $SshCommand @SshOptions $h "cd $RemoteProjectDir && sed -i 's/\r`$//' gradlew && ./gradlew -q -p load-tests/gatling gatlingClasses"
+            if ($LASTEXITCODE -ne 0) { throw "Gatling compile failed" }
+        } catch { Fail "load generator $h is not ready: $($_.Exception.Message)" }
+        & $SshCommand @SshOptions $h "mkdir -p $remoteDir"
+        if ($LASTEXITCODE -ne 0) { Fail "could not create $remoteDir on $h" }
+        $hostTokens = $tokensFile; $hostFeeder = $feederFile
+        if ($hostCount -gt 1) {
+            $from = $i * $hostUsers; $to = $from + $hostUsers - 1
+            $hostTokens = Join-Path $runDir "access-tokens-$($i + 1).txt"; $hostFeeder = Join-Path $runDir "feeder-$($i + 1).csv"
+            Write-Utf8 $hostTokens ($tokenLines[$from..$to] -join "`n")
+            Write-Utf8 $hostFeeder ((@($feederLines[0]) + $feederLines[($from + 1)..($to + 1)]) -join "`n")
+        }
+        & $ScpCommand @ScpOptions $hostTokens "${h}:$remoteDir/access-tokens.txt"
+        $tokenExit = $LASTEXITCODE
+        & $ScpCommand @ScpOptions $hostFeeder "${h}:$remoteDir/feeder.csv"
+        if ($tokenExit -ne 0 -or $LASTEXITCODE -ne 0) { Fail "could not upload tokens and feeder to $h" }
+        if ($hostCount -gt 1) { Remove-Item $hostTokens, $hostFeeder }
+    }
+    Remove-Item $archive
 }
 
 # --- 실행 전 상태 ------------------------------------------------------------------------------
@@ -453,15 +534,15 @@ $sampler = Start-Job -ArgumentList $sampleUrls, $metricsFile, $stopFile, $Thread
     }
 }
 
-function Get-GatlingArgs([string]$project, [string]$dir, [string]$feeder, [string]$tokens, [string]$result) {
-    @("-p", $project, "gatlingRun", "-DgatlingReportDir=$dir",
+function Get-GatlingArgs([string]$project, [string]$dir, [string]$feeder, [string]$tokens, [string]$result, [double]$rate = $UsersPerSecond, [int]$node = 0, [long]$startAt = 0) {
+    @("-p", $project, "gatlingRun", "-DgatlingReportDir=$dir", "-DnodeIndex=$node", "-DstartAtEpochMillis=$startAt",
         "--simulation", "com.ticket.loadtest.simulation.$simulation", "-DshowId=$showId",
         "-DcoreBaseUrl=$CoreUrl", "-DbookingFeederFile=$feeder", "-DbookingFeederOffset=0",
         "-DbookingScenario=$bookingScenario", "-DresultFile=$result",
         "-DtechnicalFailureThresholdPercent=$TechnicalFailureLimitPercent", "-DpollingTimeoutSeconds=300", "-DqueueTimeoutThresholdPercent=0",
         "-DmaxCoreAdmissionsPerSecond=0", "-DadmissionRateTolerancePercent=0",
         "-DperformanceId=$PerformanceId", "-Dusers=1", "-DdurationSeconds=$DurationSeconds",
-        "-DinjectionMode=constant-users-per-sec", "-DusersPerSecond=$UsersPerSecond", "-DtargetUsersPerSecond=$UsersPerSecond",
+        "-DinjectionMode=constant-users-per-sec", "-DusersPerSecond=$rate", "-DtargetUsersPerSecond=$rate",
         "-DaccessTokenMode=tokens", "-DaccessTokensFile=$tokens", "-DconsoleRunId=$runId",
         "-DseatStatusSource=$SeatStatusSource", "-DseatTopic=$SeatTopic",
         "-DseatUnsubscribeAfterSelect=$($SeatUnsubscribeAfterSelect.IsPresent.ToString().ToLowerInvariant())")
@@ -471,12 +552,36 @@ if ($LoadHost) {
     # 원격 명령은 공백이 있어 큰따옴표로 한 인수로 묶는다(Start-Process는 인수를 따옴표 없이 공백으로 잇는다).
     # core.autocrlf로 받은 작업 트리는 gradlew가 CRLF라서 Linux에서 실행되지 않는다(/bin/sh^M). 실행 전에 LF로 바꾼다.
     # 원격 명령은 큰따옴표로 묶여 전달되므로 안에 따옴표를 쓰지 않는다. 안쪽 bash가 \\r을 \r로 풀어 sed에 넘긴다.
-    $remoteRun = "timeout $($DurationSeconds + 900)s bash -lc 'cd $RemoteProjectDir && sed -i s/\\r`$// gradlew && ./gradlew " + ((Get-GatlingArgs "load-tests/gatling" $remoteDir "$remoteDir/feeder.csv" "$remoteDir/access-tokens.txt" "$remoteDir/booking-results.csv") -join " ") +
-        "; code=`$?; cp load-tests/gatling/build/gatling-jvm.log $remoteDir/ 2>/dev/null; exit `$code'"
-    $sshArgs = @($SshOptions | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) + $LoadHost + ('"' + $remoteRun + '"')
+    # 부하 발생기 CPU도 남긴다(vmstat.txt, 1초). 포화하면 응답 시간이 클라이언트 쪽에서 부푼다.
+    # 여러 대면 같은 시각에 주입을 시작한다. 시작 시각은 첫 부하 발생기의 시계로 정한다(EC2끼리는 시계가 맞고, 이 PC 시계는 20초 넘게 어긋난 적이 있다).
+    $startAt = 0L
+    if ($hostCount -gt 1) {
+        # %3N은 uutils date(Ubuntu 26.04)에서 9자리를 낸 적이 있다. 나노초까지 받아 앞 13자리(밀리초)만 쓴다.
+        $remoteNow = "$(& $SshCommand @SshOptions $LoadHosts[0] 'date +%s%N | cut -c1-13')".Trim()
+        if ($remoteNow -notmatch '^\d{13}$') { Fail "could not read the clock of $($LoadHosts[0])" }
+        $startAt = [long]$remoteNow + 30000
+    }
+    $sshQuoted = @($SshOptions | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } })
+    $procs = @(for ($i = 0; $i -lt $hostCount; $i++) {
+        $gatlingArgs = Get-GatlingArgs "load-tests/gatling" $remoteDir "$remoteDir/feeder.csv" "$remoteDir/access-tokens.txt" "$remoteDir/booking-results.csv" ($UsersPerSecond / $hostCount) $i $startAt
+        $remoteRun = "timeout $($DurationSeconds + 900)s bash -lc 'cd $RemoteProjectDir && sed -i s/\\r`$// gradlew && (vmstat -n -t 1 > $remoteDir/vmstat.txt 2>&1 &) && ./gradlew " + ($gatlingArgs -join " ") +
+            "; code=`$?; pkill -x vmstat; cp load-tests/gatling/build/gatling-jvm.log $remoteDir/ 2>/dev/null; exit `$code'"
+        $suffix = if ($hostCount -gt 1) { "-$($i + 1)" } else { "" }
+        $p = Start-Detached $SshCommand ($sshQuoted + $LoadHosts[$i] + ('"' + $remoteRun + '"')) (Join-Path $runDir "gatling$suffix.log") (Join-Path $runDir "gatling$suffix.err") $repo
+        $null = $p.Handle
+        $p
+    })
     # 중단하면 SSH 클라이언트만 끊어서는 원격 Gatling이 남는다. 실행 폴더 경로가 든 원격 프로세스(gradle, Gatling JVM)를 끝낸다.
-    $stopRemote = { & $SshCommand @SshOptions $LoadHost "pkill -f $remoteDir" | Out-Null }
-    $gatlingExit = Invoke-Process $SshCommand $sshArgs (Join-Path $runDir "gatling.log") (Join-Path $runDir "gatling.err") $abortFile $stopRemote
+    while (@($procs | Where-Object { -not $_.HasExited }).Count -gt 0) {
+        if (Test-Path $abortFile) {
+            foreach ($h in $LoadHosts) { & $SshCommand @SshOptions $h "pkill -x vmstat; pkill -f $remoteDir" | Out-Null }
+            foreach ($p in $procs) { & cmd /c "taskkill /T /F /PID $($p.Id) >nul 2>&1" }
+            break
+        }
+        Start-Sleep -Seconds 1
+    }
+    $exitCodes = @($procs | ForEach-Object { $_.WaitForExit(); $_.ExitCode })
+    $gatlingExit = @($exitCodes | Where-Object { $_ -ne 0 }) + 0 | Select-Object -First 1
 } else {
     $runArgs = Get-GatlingArgs $gatlingProject $runDir $feederFile $tokensFile (Join-Path $runDir 'booking-results.csv')
     # Gatling JVM은 Gradle 데몬의 자식이라 띄운 프로세스 트리 밖에 있다. 명령행에 실행 폴더가 든 java를 끝낸다.
@@ -505,15 +610,26 @@ if ($walBefore) {
 }
 if ($LoadHost) {
     # 결과를 받아 오고, 토큰이 든 원격 실행 폴더를 지운다. 토큰·피더는 이 PC에 이미 있어 받지 않는다.
+    # 한 대면 실행 폴더에, 여러 대면 load-<번호> 폴더에 풀고 판정에 쓰는 파일만 실행 폴더에 합친다(Merge-LoadResults).
     $remoteArchive = "$remoteDir.tgz"
-    & $SshCommand @SshOptions $LoadHost "tar -czf $remoteArchive --exclude=./access-tokens.txt --exclude=./feeder.csv -C $remoteDir .; rm -rf $remoteDir"
-    $localArchive = Join-Path $runDir "remote-results.tgz"
-    & $ScpCommand @ScpOptions "${LoadHost}:$remoteArchive" $localArchive
-    $downloadExit = $LASTEXITCODE
-    & $SshCommand @SshOptions $LoadHost "rm -f $remoteArchive"
-    if ($downloadExit -ne 0) { Fail "could not download results from $LoadHost (see gatling.log)" }
-    & $TarCommand -xzf $localArchive -C $runDir
-    Remove-Item $localArchive
+    $loadDirs = @(for ($i = 0; $i -lt $hostCount; $i++) {
+        $h = $LoadHosts[$i]
+        & $SshCommand @SshOptions $h "tar -czf $remoteArchive --exclude=./access-tokens.txt --exclude=./feeder.csv -C $remoteDir .; rm -rf $remoteDir"
+        $localArchive = Join-Path $runDir "remote-results.tgz"
+        & $ScpCommand @ScpOptions "${h}:$remoteArchive" $localArchive
+        $downloadExit = $LASTEXITCODE
+        & $SshCommand @SshOptions $h "rm -f $remoteArchive"
+        if ($downloadExit -ne 0) { Fail "could not download results from $h (see gatling.log)" }
+        $target = if ($hostCount -gt 1) { Join-Path $runDir "load-$($i + 1)" } else { $runDir }
+        New-Item -ItemType Directory -Force $target | Out-Null
+        & $TarCommand -xzf $localArchive -C $target
+        Remove-Item $localArchive
+        $target
+    })
+    # 한 대라도 증거 파일이 없으면 합치지 않는다. 분석의 "no booking-evidence.json" 중단(2)으로 끝난다.
+    if ($hostCount -gt 1 -and -not (Test-Path $abortFile) -and @($loadDirs | Where-Object { -not (Test-Path (Join-Path $_ "booking-evidence.json")) }).Count -eq 0) {
+        Merge-LoadResults $loadDirs
+    }
 } else {
     $gcLog = Join-Path $gatlingProject "build\gatling-jvm.log"
     if (Test-Path $gcLog) { Copy-Item $gcLog (Join-Path $runDir "gatling-jvm.log") }
@@ -621,19 +737,25 @@ $jitSeconds = ($instances | ForEach-Object { $_.jitCompileSeconds } | Measure-Ob
 $cpuMsPerUser = [Math]::Round(($instances | ForEach-Object { $_.coreCpuSeconds * 1000 } | Measure-Object -Sum).Sum / $users, 1)
 $timeouts = @(Get-Content $metricsFile | Select-String "TIMEOUT").Count
 $gcMax = 0
-if (Test-Path (Join-Path $runDir "gatling-jvm.log")) {
-    foreach ($m in [regex]::Matches((Get-Content (Join-Path $runDir "gatling-jvm.log") -Raw), 'Pause [^\r\n]* ([0-9.]+)ms')) { $gcMax = [Math]::Max($gcMax, [double]$m.Groups[1].Value) }
+# 여러 대면 load-<번호> 폴더마다 있다. 가장 긴 멈춤을 쓴다.
+foreach ($gcLog in @(Get-ChildItem (Join-Path $runDir "gatling-jvm.log"), (Join-Path $runDir "load-*\gatling-jvm.log") -ErrorAction SilentlyContinue)) {
+    foreach ($m in [regex]::Matches((Get-Content $gcLog.FullName -Raw), 'Pause [^\r\n]* ([0-9.]+)ms')) { $gcMax = [Math]::Max($gcMax, [double]$m.Groups[1].Value) }
 }
 
 # Gatling 쪽 요청별 p95/p99: HTML 리포트 통계 표에서 읽는다(col-10 = 95th, col-11 = 99th pct). 사용자가 실제로 기다린 시간이다.
+# 여러 대면 대수별 리포트 값의 최댓값이다(Merge-LoadResults 설명).
 $requests = [ordered]@{}
-$report = Get-ChildItem (Join-Path $runDir "$($simulation.ToLower())-*\index.html") -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($report) {
-    $html = [IO.File]::ReadAllText($report.FullName, [Text.Encoding]::UTF8)
+$reportFiles = @(Get-ChildItem (Join-Path $runDir "$($simulation.ToLower())-*\index.html"), (Join-Path $runDir "load-*\$($simulation.ToLower())-*\index.html") -ErrorAction SilentlyContinue)
+$report = $reportFiles.Count -ge $hostCount
+foreach ($reportFile in $reportFiles) {
+    $html = [IO.File]::ReadAllText($reportFile.FullName, [Text.Encoding]::UTF8)
     foreach ($row in [regex]::Matches($html, '<tr[^>]*>(?:(?!</tr>).)*?</tr>', 'Singleline')) {
         $name = [regex]::Match($row.Value, 'class="ellipsed-name">([^<]+)<').Groups[1].Value.Trim()
         $cols = @{}; foreach ($m in [regex]::Matches($row.Value, 'col-(\d+)">([^<]*)<')) { $cols[[int]$m.Groups[1].Value] = $m.Groups[2].Value.Trim().Replace(",", "") }
-        if ($name -and $cols[10] -match '^\d+$' -and $cols[11] -match '^\d+$') { $requests[$name] = [ordered]@{ p95Ms = [int]$cols[10]; p99Ms = [int]$cols[11] } }
+        if (-not $name -or $cols[10] -notmatch '^\d+$' -or $cols[11] -notmatch '^\d+$') { continue }
+        if ($requests.Contains($name)) {
+            $requests[$name].p95Ms = [Math]::Max($requests[$name].p95Ms, [int]$cols[10]); $requests[$name].p99Ms = [Math]::Max($requests[$name].p99Ms, [int]$cols[11])
+        } else { $requests[$name] = [ordered]@{ p95Ms = [int]$cols[10]; p99Ms = [int]$cols[11] } }
     }
 }
 
@@ -648,6 +770,26 @@ $leftAtEnd = @($results | Where-Object { $_.flowCompletedAt -and [datetime]$_.fl
 $tail = @($results | Where-Object { [datetime]$_.coreAdmittedAt -ge $injectionEnd.AddSeconds(-$TailWindowSeconds) -and $_.coreResidenceMillis } |
     ForEach-Object { [int]$_.coreResidenceMillis } | Sort-Object)
 $tailMedian = if ($tail.Count -gt 0) { $tail[[int][Math]::Floor($tail.Count / 2)] } else { $null }
+# 부하 발생기 CPU(vmstat.txt, EC2 시계 UTC): 주입 구간 안의 idle 최솟값·평균과 실행 대기열(r) 최댓값. 판정에는 쓰지 않고 기록한다.
+$loadGenerators = @(for ($i = 0; $i -lt $LoadHosts.Count; $i++) {
+    $file = if ($hostCount -gt 1) { Join-Path $runDir "load-$($i + 1)\vmstat.txt" } else { Join-Path $runDir "vmstat.txt" }
+    if (-not (Test-Path $file) -or $injectionWindow.Count -lt 2) { continue }
+    $lines = @(Get-Content $file)
+    $header = @(@($lines | Where-Object { $_ -match '^\s*r\s+b\s' })[0].Trim() -split '\s+')
+    $winFrom = $injectionWindow[0].Replace("T", " ").TrimEnd("Z"); $winTo = $injectionWindow[1].Replace("T", " ").TrimEnd("Z")
+    $idle = @(); $queue = @()
+    foreach ($line in $lines) {
+        # 값 줄은 머리글의 시간대 칸(UTC) 자리에 날짜·시각 두 칸이 온다.
+        $c = $line.Trim() -split '\s+'
+        if ($c.Count -ne $header.Count + 1 -or $c[0] -notmatch '^\d+$') { continue }
+        $time = "$($c[-2]) $($c[-1])"
+        if ($time -lt $winFrom -or $time -gt $winTo) { continue }
+        $idle += [int]$c[[Array]::IndexOf($header, "id")]; $queue += [int]$c[[Array]::IndexOf($header, "r")]
+    }
+    if ($idle.Count -eq 0) { continue }
+    [ordered]@{ host = $LoadHosts[$i]; idleMinPercent = ($idle | Measure-Object -Minimum).Minimum; idleAvgPercent = [Math]::Round(($idle | Measure-Object -Average).Average)
+        runQueueMax = ($queue | Measure-Object -Maximum).Maximum; samples = $idle.Count }
+})
 
 # 유효성: 부하 발생기가 목표 속도로 사람을 넣었는가. Core가 막히면 입장은 일정하고 완료만 흔들린다.
 $invalid = @()
@@ -750,7 +892,7 @@ $summary = [ordered]@{
         overloaded = $evidence.overloadedUsers; residenceP95Ms = $evidence.p95CoreResidenceMillis; residenceP99Ms = $evidence.p99CoreResidenceMillis
         maxActiveUsers = $evidence.maxObservedActiveUsers; injectionWindowUtc = $injectionWindow; admissionsPerSecondMin = $minAdmit; admissionsPerSecondMax = $maxAdmit; gatlingGcMaxPauseMs = $gcMax
         requests = $requests; leftAtInjectionEnd = $leftAtEnd; tailResidenceMedianMs = $tailMedian
-        rejections = $rejections; minuteFailures = @($minuteFailures | Select-Object -First 20); duplicateSales = $duplicateSales }
+        rejections = $rejections; minuteFailures = @($minuteFailures | Select-Object -First 20); duplicateSales = $duplicateSales; loadGenerators = $loadGenerators }
     server = [ordered]@{ hikariActiveMax = $maxActiveConn; hikariPendingMax = $maxPending; tomcatBusyMax = $maxBusy; processCpuMax = $maxCpu; jitCompileSeconds = $jitSeconds; coreCpuMsPerUser = $cpuMsPerUser
         metricTimeouts = $timeouts; postgresWal = $wal; cpuPerRequestRatio = $cpuRatio; instances = $instances }
     coreRequests = $core
@@ -782,6 +924,7 @@ if ($rejections.Count -gt 0) { Write-Host ("rejections: " + (($rejections.Keys |
 if ($duplicateSales) { Write-Host ("duplicate sale: {0} overlapping order pairs, {1} orders on {2} seats" -f $duplicateSales.overlappingOrderPairs, $duplicateSales.orders, $duplicateSales.seats) }
 if ($minuteFailures.Count -gt 0) { Write-Host ("per-minute: " + (($minuteFailures | Select-Object -First 5) -join "; ")) }
 foreach ($name in $requests.Keys) { Write-Host ("  gatling {0}: p95 {1} p99 {2} ms" -f $name, $requests[$name].p95Ms, $requests[$name].p99Ms) }
+foreach ($g in $loadGenerators) { Write-Host ("load generator {0}: idle min {1}% avg {2}%, run queue max {3} ({4}s)" -f $g.host, $g.idleMinPercent, $g.idleAvgPercent, $g.runQueueMax, $g.samples) }
 Write-Host ("server: hikari {0}/{1} (pending max {2}), tomcat busy max {3}/{4}, cpu max {5}, orders before {6}" -f $maxActiveConn, $hikariMax, $maxPending, $maxBusy, $tomcatMax, $maxCpu, $ordersBefore)
 Write-Host ("jvm: jit {0}s, core cpu {1}ms/user" -f $jitSeconds, $cpuMsPerUser)
 if ($instances.Count -gt 1) {
