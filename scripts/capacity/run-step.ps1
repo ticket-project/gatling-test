@@ -713,7 +713,8 @@ $maxCpu = Get-SampleMax $samples "process_cpu"
 # 누적 카운터의 인스턴스별 실행 전후 차이.
 function Get-CounterDelta([int]$index, [string]$name) { (Get-Gauge $after[$index] $name) - (Get-Gauge $before[$index] $name) }
 # 라벨 조합마다 줄이 따로 있는 카운터(요청 수)는 모든 줄을 더한다.
-function Get-Total([string]$text, [string]$name) { ([regex]::Matches($text, "(?m)^$name\{[^}]*\} ([0-9.eE+-]+)") | ForEach-Object { [double]$_.Groups[1].Value } | Measure-Object -Sum).Sum }
+# uri 라벨에 {performanceId} 같은 중괄호가 있으므로 Get-Buckets처럼 라벨 구간을 줄 끝의 "} 값"까지 읽는다.
+function Get-Total([string]$text, [string]$name) { ([regex]::Matches($text, "(?m)^$name\{.*\} ([0-9.eE+-]+)\r?$") | ForEach-Object { [double]$_.Groups[1].Value } | Measure-Object -Sum).Sum }
 $instances = @(for ($i = 0; $i -lt $MetricsUrls.Count; $i++) {
     $rows = @($samples | Where-Object { [int]$_.instance -eq $i + 1 })
     $cpuSeconds = (Get-CounterDelta $i "process_cpu_time_ns_total") / 1e9
