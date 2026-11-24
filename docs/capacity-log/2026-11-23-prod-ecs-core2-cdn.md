@@ -162,7 +162,8 @@
   어긋나지 않지만 절대값은 틀리다(추정).
 - **어떻게 발견했나**: 실행 전후 Prometheus 원문에서 사용자당 요청 수를 다시 세다가 두 날 모두 1.90으로 같게 나와(11-20에는 두 요청이 더 있었다) 정규식을 봤다.
 - **직접 보려면**: 아무 운영 실행 폴더의 `summary.json`에서 `server.instances[0].httpRequests`와 `coreRequests`의 `count` 합을 비교한다 → 앞이 절반보다 작다.
-- **상태**: 열림. `Get-Total`을 `Get-Buckets`처럼 `\{(.*)\} 값` 끝까지 읽게 고친다.
+- **상태**: 고침(`fe3dd07`). `Get-Total`이 `Get-Buckets`처럼 줄 끝의 `} 값`까지 읽는다. 11-23 500 u/s 저장 원문으로 다시 세면 인스턴스 합
+  82,798건(API 67,636건 + WebSocket 연결 약 15,000건 + actuator)이다. 이전 실행의 `httpRequests`·`cpuMsPerRequest`는 틀린 값이다.
 
 ### 그 밖
 
