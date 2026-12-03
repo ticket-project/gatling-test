@@ -107,7 +107,7 @@ ticket core-capacity production.md "포화 판단"). 부하 발생기 idle은 `c
   4. Datadog Profiling → `service:ticket-be env:prod`, 12-03 04:59:43~05:01:11Z → 스레드 보기에서 `task-` 스레드 몫이 약 7%다.
 - **해결 선택지**(Core 결정은 사용자)
   - 그대로 두고 새 C를 기준으로 삼는다 — 장점: ADR 0025의 최소 한 번 전달을 그대로 쓴다 / 단점: 수용량 약 −12% 이상 / 다시 잴 것 없음.
-  - `completion-mode`를 `delete`(기본값)로 — 장점: 완료 UPDATE가 DELETE 하나로 바뀌어 행이 쌓이지 않는다 / 단점: ADR 0025가 고른 처리 이력·지연
+  - `completion-mode`를 `delete`로(기본값은 `update`) — 장점: 완료 UPDATE가 DELETE 하나로 바뀌어 행이 쌓이지 않는다 / 단점: ADR 0025가 고른 처리 이력·지연
     기록을 잃고, 처리 중 UPDATE가 남아 대여 횟수는 그대로다(처리 중 UPDATE + DELETE) / 기대: 대여 횟수는 그대로, 쥔 시간만 조금 줄어들 수 있음.
   - Hikari 풀을 키운다(예: 태스크당 15, RDS 79개 안) — 장점: 설정 하나 / 단점: CPU가 함께 포화라 효과가 작을 수 있다(10-12 로컬 풀 20 실험은 효과 없음,
     다른 한계) / 기대: 450에서 연결 대기가 줄고 좌석 상태 p95가 내려가는지.
