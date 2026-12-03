@@ -92,8 +92,10 @@ ticket core-capacity production.md "포화 판단"). 부하 발생기 idle은 `c
     포화와 상관없는 구조적 증가다.
   - CPU는 `task-*`가 0.3~0.6ms를 더 쓰고, 요청 스레드의 주문 생성은 Redis 표시가 빠져 약 0.1ms 줄었다. JIT 몫(0.5~0.9ms)은 예열 부족(P-055)이라
     ADR 0025 몫이 아니다.
-  - 미확인: 처리 중 UPDATE가 `completion-mode`와 상관없이 늘 실행되는지(Spring Modulith 문서·코드 미확인), 보관함 이벤트 지연(`completion_date −
-    publication_date`)과 DB 문장별 시간. 지연을 볼 쿼리는 준비했지만 측정을 멈춰 돌리지 않았다.
+  - 처리 중 UPDATE는 `completion-mode`와 상관없다. Spring Modulith 2.0부터 listener를 감싼 interceptor가 listener 호출 전에 publication을
+    `PROCESSING`으로, 끝나면 `COMPLETED`·`FAILED`로 바꾼다(Spring Modulith 문서 "Working with Application Events", Event Publication Lifecycle).
+    `completion-mode`는 끝난 뒤를 UPDATE로 남길지(`update`), 지울지(`delete`), archive로 옮길지(`archive`)만 정한다.
+  - 미확인: 보관함 이벤트 지연(`completion_date − publication_date`)과 DB 문장별 시간. 지연을 볼 쿼리는 준비했지만 측정을 멈춰 돌리지 않았다.
 - **어떻게 발견했나**: 370에서 이미 바쁜 스레드 200/200, Hikari 대기 184로 11-23(136·51)보다 무거웠다. 실행 전후 Prometheus에서 연결 대여·쥔 시간을
   사용자 수로 나눠 11-23과 나란히 놓았고, 늘어난 횟수가 주문 수의 두 배인 것을 보고 ADR 0025의 보관함 갱신으로 좁혔다.
 - **직접 보려면**
@@ -106,7 +108,7 @@ ticket core-capacity production.md "포화 판단"). 부하 발생기 idle은 `c
 - **해결 선택지**(Core 결정은 사용자)
   - 그대로 두고 새 C를 기준으로 삼는다 — 장점: ADR 0025의 최소 한 번 전달을 그대로 쓴다 / 단점: 수용량 약 −12% 이상 / 다시 잴 것 없음.
   - `completion-mode`를 `delete`(기본값)로 — 장점: 완료 UPDATE가 DELETE 하나로 바뀌어 행이 쌓이지 않는다 / 단점: ADR 0025가 고른 처리 이력·지연
-    기록을 잃고, 대여 횟수는 그대로일 수 있다(미확인) / 기대: 쥔 시간만 조금 줄어듦.
+    기록을 잃고, 처리 중 UPDATE가 남아 대여 횟수는 그대로다(처리 중 UPDATE + DELETE) / 기대: 대여 횟수는 그대로, 쥔 시간만 조금 줄어들 수 있음.
   - Hikari 풀을 키운다(예: 태스크당 15, RDS 79개 안) — 장점: 설정 하나 / 단점: CPU가 함께 포화라 효과가 작을 수 있다(10-12 로컬 풀 20 실험은 효과 없음,
     다른 한계) / 기대: 450에서 연결 대기가 줄고 좌석 상태 p95가 내려가는지.
   - 보관함 갱신을 묶어 쓴다(완료 표시를 모아서 한 번에) — 장점: 대여 횟수를 크게 줄인다 / 단점: Spring Modulith 기본 동작 밖이라 직접 만들 코드가 생긴다 /
