@@ -8,7 +8,8 @@
   요청으로 멈춰 C와 3분 확인은 정하지 못했다. 한계는 11-23과 같이 Core CPU다(450 재현 CPU 대기 최대 88%).
 - **내려간 까닭(P-062)**: 같은 370 u/s에서 사용자당 DB 연결 대여 2.78 → 4.61회, 연결을 쥔 시간 합 7.9 → 26.0ms. 늘어난 1.83회는 주문(사용자당
   0.89건)마다 Spring Modulith가 따로 여는 "처리 중 UPDATE"·"완료 UPDATE" 트랜잭션 둘과 맞는다. 450 u/s에서는 쥔 시간 합 44ms로 연결 20개를
-  거의 다 쓴다. 비동기 listener 스레드(`task-*`)는 사용자당 CPU 0.3~0.6ms를 더 쓴다.
+  거의 다 쓴다. 비동기 listener 스레드(`task-*`)는 사용자당 CPU 0.3~0.6ms를 더 쓴다. RDS Performance Insights에서도 SQL 1위는 `COMMIT`이고 행 잠금
+  대기는 없었다.
 - **측정 조건**: 80 u/s 예열 여섯 번 뒤에도 첫 고부하 실행에서 JIT가 21~35초 돌아 370이 처음엔 FAIL했다(P-055 근거 추가). 사용자당 CPU 증가의
   일부(JIT 0.5~0.9ms, 11-23 0.12ms)는 덜 데운 탓이다.
 - **환경**: 켤 때 옛 태스크 정의(`ticket-be:14`) 태스크 둘이 새 태스크와 약 9분 함께 돌며 주문 만료 206건을 옛 방식으로 처리했다(P-061).
@@ -85,6 +86,29 @@ ticket core-capacity production.md "포화 판단"). 부하 발생기 idle은 `c
 
   추적기가 비동기 listener에 요청 문맥을 넘겨서 `task-*` 표본 일부가 주문 생성 요청 이름으로 잡힌다. 그래서 주문 생성은 요청 스레드만 따로 읽었다.
   11-23 프로파일은 보관 기간이 지나 다시 읽지 못해 11-23 칸은 그날 일지 값이다(창·방식이 조금 다르다).
+- **근거 3, DB 대기**: RDS Performance Insights의 평균 활성 세션 수(`db.load.avg`). 실행마다 값이 가장 큰 1분이고, 시각은 조회 결과의 1분
+  시각이다. RDS는 vCPU 2개다. 행 잠금 대기(`Lock:*`)는 다섯 구간 모두 대기 상위 10개에 없다.
+
+  | 평균 활성 세션 | 370(13:57) | 370 재현(14:01) | 450(14:10) | 450 재현(14:22) | 440(14:27) |
+  | --- | --- | --- | --- | --- | --- |
+  | 합계 | 1.20 | 1.76 | 2.36 | 4.66 | 3.03 |
+  | 대기 `CPU` | 0.17 | 0.35 | 0.62 | 1.76 | 1.17 |
+  | 대기 WAL 기록(`LWLock:WALWrite` + `IO:WalSync`) | 0.61 | 0.80 | 1.12 | 0.68 | 0.27 |
+  | 대기 `Client:ClientRead` | 0.39 | 0.59 | 0.60 | 1.95 | 1.28 |
+  | 대기 `LWLock:BufferContent` | 0 | 0 | 0 | 0.21 | 0.21 |
+  | SQL `COMMIT` | 0.88 | 1.06 | 1.40 | 1.87 | 0.72 |
+  | 그중 WAL 기록 대기 | 0.61 | 0.78 | 1.11 | 0.45 | 0.10 |
+  | SQL `autovacuum: ANALYZE public.event_publication` | 0 | 0 | 0.05 | 0.66 | 0.28 |
+  | SQL `DefaultJpaEventPublication` INSERT·UPDATE 세 종류 합 | 0.08 | 0.12 | 0.17 | 0.45 | 0.24 |
+  | SQL `orders`·`order_seats` INSERT 합 | 0.07 | 0.37 | 0.51 | 0.87 | 1.31 |
+
+  - `COMMIT`이 다섯 구간 모두 SQL 1위이고, 370·450 첫 실행에서는 `COMMIT` 대기의 70~80%가 WAL 기록(커밋한 내용을 디스크에 쓰고 끝나기를 기다림)이다.
+    보관함 문장 자체는 작지만, 처리 중 UPDATE·완료 UPDATE가 각자 커밋하므로 주문마다 커밋이 둘 늘어난다. 늘어난 커밋이 WAL 기록 대기를 키운 것으로 본다
+    (추정: 11-23 PI는 보관 기간 7일이 지나 조회가 거부돼 비교하지 못했다).
+  - 450 재현·440은 `Client:ClientRead`(DB가 Core의 다음 명령을 기다림)가 가장 크다. AWS 문서는 클라이언트 CPU 압박과 많은 왕복을 원인으로 든다. 이때 Core
+    CPU 대기가 최대 70~88%였으므로, 연결을 쥔 Core 스레드가 CPU를 기다려 다음 문장을 늦게 보낸 것으로 본다. 근거 1에서 "한 번 쥔 시간"이 늘어난 것과 같은
+    현상이다.
+  - 보관함 행이 주문마다 INSERT·UPDATE되어 `event_publication`에 자동 ANALYZE가 돌았다. 450 재현 1분에는 0.66 세션으로 보관함 문장 합(0.45)보다 컸다.
 - **원인 판단**
   - 대여 +1.83회 ≈ 사용자당 주문 0.89건 × 2. ticket `application.yml`의 `completion-mode: update` 설명대로 주문마다 문장이 INSERT(주문 트랜잭션 안)·처리 중
     UPDATE·완료 UPDATE 셋이고, 뒤의 둘이 각자 연결을 빌린다(listener는 `propagation = NOT_SUPPORTED`라 자기 트랜잭션이 없다).
@@ -95,7 +119,7 @@ ticket core-capacity production.md "포화 판단"). 부하 발생기 idle은 `c
   - 처리 중 UPDATE는 `completion-mode`와 상관없다. Spring Modulith 2.0부터 listener를 감싼 interceptor가 listener 호출 전에 publication을
     `PROCESSING`으로, 끝나면 `COMPLETED`·`FAILED`로 바꾼다(Spring Modulith 문서 "Working with Application Events", Event Publication Lifecycle).
     `completion-mode`는 끝난 뒤를 UPDATE로 남길지(`update`), 지울지(`delete`), archive로 옮길지(`archive`)만 정한다.
-  - 미확인: 보관함 이벤트 지연(`completion_date − publication_date`)과 DB 문장별 시간. 지연을 볼 쿼리는 준비했지만 측정을 멈춰 돌리지 않았다.
+  - 미확인: 보관함 이벤트 지연(`completion_date − publication_date`). 지연을 볼 쿼리는 준비했지만 측정을 멈춰 돌리지 않았다.
 - **어떻게 발견했나**: 370에서 이미 바쁜 스레드 200/200, Hikari 대기 184로 11-23(136·51)보다 무거웠다. 실행 전후 Prometheus에서 연결 대여·쥔 시간을
   사용자 수로 나눠 11-23과 나란히 놓았고, 늘어난 횟수가 주문 수의 두 배인 것을 보고 ADR 0025의 보관함 갱신으로 좁혔다.
 - **직접 보려면**
@@ -105,6 +129,10 @@ ticket core-capacity production.md "포화 판단"). 부하 발생기 idle은 `c
   3. 같은 파일의 `hikaricp_connections_usage_seconds_sum`은 11-23 505.1 → 548.8, 522.2 → 565.8(합 87.3초), 12-03 344.4 → 491.4, 297.9 → 439.4(합
      288.5초)다. 사용자로 나누면 7.9ms와 26.0ms다.
   4. Datadog Profiling → `service:ticket-be env:prod`, 12-03 04:59:43~05:01:11Z → 스레드 보기에서 `task-` 스레드 몫이 약 7%다.
+  5. `aws pi get-resource-metrics --service-type RDS --identifier <DbiResourceId> --start-time 2026-12-03T04:56:00Z --end-time 2026-12-03T05:29:00Z
+     --period-in-seconds 60 --metric-queries '[{"Metric":"db.load.avg","GroupBy":{"Group":"db.wait_event","Limit":10}}]'` → 근거 3의 대기 행.
+     `db.wait_event`를 `db.sql_tokenized`로 바꾸면 SQL 행이다. `<DbiResourceId>`는 `aws rds describe-db-instances --db-instance-identifier
+     ticket-core-db --query 'DBInstances[0].DbiResourceId' --output text`로 얻는다. PI 보관 기간이 7일이라 2026-12-10께부터는 조회되지 않는다.
 - **해결 선택지**(Core 결정은 사용자)
   - 그대로 두고 새 C를 기준으로 삼는다 — 장점: ADR 0025의 최소 한 번 전달을 그대로 쓴다 / 단점: 수용량 약 −12% 이상 / 다시 잴 것 없음.
   - `completion-mode`를 `delete`로(기본값은 `update`) — 장점: 완료 UPDATE가 DELETE 하나로 바뀌어 행이 쌓이지 않는다 / 단점: ADR 0025가 고른 처리 이력·지연
